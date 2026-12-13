@@ -53,6 +53,8 @@ Thumbs.db
 *.mov
 *.webm
 *.png
+# Keep figures used by the docs
+!docs/figures/*.png
 !assets/**/*.png
 *.log
 cache/
