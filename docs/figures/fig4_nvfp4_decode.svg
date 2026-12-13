@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="470" viewBox="0 0 980 470" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr4" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect width="980" height="470" fill="#ffffff"/>
+  <text x="20" y="28" font-size="18" font-weight="bold" fill="#111">Figure 4. NVFP4 expert weights: storage layout and decode path</text>
+
+  <!-- stored tensors -->
+  <rect x="20" y="60" width="290" height="250" rx="8" fill="#f2f6fb" stroke="#3a6ea5"/>
+  <text x="165" y="86" font-size="14" font-weight="bold" text-anchor="middle" fill="#111">On disk (per expert tensor)</text>
+  <rect x="40" y="105" width="250" height="52" rx="6" fill="#ffffff" stroke="#3a6ea5"/>
+  <text x="165" y="126" font-size="12" text-anchor="middle" fill="#111">weight: U8 [E, out, in/2]</text>
+  <text x="165" y="146" font-size="11" text-anchor="middle" fill="#555">two 4-bit E2M1 codes per byte</text>
+  <rect x="40" y="170" width="250" height="52" rx="6" fill="#ffffff" stroke="#3a6ea5"/>
+  <text x="165" y="191" font-size="12" text-anchor="middle" fill="#111">weight_scale: F8_E4M3</text>
+  <text x="165" y="211" font-size="11" text-anchor="middle" fill="#555">one scale per 16 weights (tiled)</text>
+  <rect x="40" y="235" width="250" height="52" rx="6" fill="#ffffff" stroke="#3a6ea5"/>
+  <text x="165" y="256" font-size="12" text-anchor="middle" fill="#111">weight_scale_2: F32 [E]</text>
+  <text x="165" y="276" font-size="11" text-anchor="middle" fill="#555">one scale per expert</text>
+
+  <!-- decode -->
+  <rect x="350" y="60" width="290" height="250" rx="8" fill="#eef7ee" stroke="#2e7d32"/>
+  <text x="495" y="86" font-size="14" font-weight="bold" text-anchor="middle" fill="#111">Decode (on GPU, per layer)</text>
+  <text x="495" y="112" font-size="12" text-anchor="middle" fill="#333">1. unpack nibbles (high nibble = even element)</text>
+  <text x="495" y="136" font-size="12" text-anchor="middle" fill="#333">2. code to value via E2M1 table</text>
+  <text x="495" y="160" font-size="12" text-anchor="middle" fill="#333">3. un-tile the cuBLAS 128x4 scale layout</text>
+  <text x="495" y="184" font-size="12" text-anchor="middle" fill="#333">4. w = E2M1(code) x block_scale x expert_scale</text>
+  <text x="495" y="208" font-size="12" text-anchor="middle" fill="#333">5. transpose [E, out, in] to [E, in, out]</text>
+  <text x="495" y="240" font-size="11" text-anchor="middle" fill="#555">only this rank's expert slice is decoded</text>
+  <text x="495" y="260" font-size="11" text-anchor="middle" fill="#555">(expert parallelism: ep = 2)</text>
+
+  <!-- memory -->
+  <rect x="680" y="60" width="280" height="250" rx="8" fill="#fdf2f2" stroke="#b03a2e"/>
+  <text x="820" y="86" font-size="14" font-weight="bold" text-anchor="middle" fill="#111">In GPU memory</text>
+  <text x="820" y="112" font-size="12" text-anchor="middle" fill="#333">bf16 per layer, transient</text>
+  <text x="820" y="136" font-size="12" text-anchor="middle" fill="#333">then FP8 (e4m3) with per-</text>
+  <text x="820" y="154" font-size="12" text-anchor="middle" fill="#333">output-channel scale</text>
+  <text x="820" y="182" font-size="12" text-anchor="middle" fill="#333">MAGI2_MOE_FP8=1 path in the</text>
+  <text x="820" y="200" font-size="12" text-anchor="middle" fill="#333">fork's loader</text>
+  <text x="820" y="236" font-size="11" text-anchor="middle" fill="#555">Expert weights per GPU: about 54 GB (estimate:</text>
+  <text x="820" y="254" font-size="11" text-anchor="middle" fill="#555">217 GB bf16 halved by FP8, split by ep = 2)</text>
+
+  <!-- arrows -->
+  <line x1="312" y1="185" x2="348" y2="185" stroke="#444" stroke-width="2" marker-end="url(#arr4)"/>
+  <line x1="642" y1="185" x2="678" y2="185" stroke="#444" stroke-width="2" marker-end="url(#arr4)"/>
+
+  <!-- formula box -->
+  <rect x="20" y="340" width="940" height="100" rx="8" fill="#ffffff" stroke="#888"/>
+  <text x="40" y="366" font-size="13" fill="#111">Format: NVFP4 as written by comfy-kitchen (block size 16, E4M3 block scales chosen by a squared-error search, per-expert fp32 scale).</text>
+  <text x="40" y="388" font-size="13" fill="#111">Storage: 4.5 bits per weight. Full 36-layer expert stack: about 61 GB on disk (vs 217 GB bf16). Only the 36 MoE layers are quantized.</text>
+  <text x="40" y="414" font-size="12" fill="#555">All other tensors (attention, norms, MHC, embeddings) keep their original keys and dtypes and are loaded as-is.</text>
+</svg>

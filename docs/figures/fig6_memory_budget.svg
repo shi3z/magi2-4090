@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="420" viewBox="0 0 980 420" font-family="Helvetica, Arial, sans-serif">
+  <rect width="980" height="420" fill="#ffffff"/>
+  <text x="20" y="28" font-size="18" font-weight="bold" fill="#111">Figure 6. GPU memory on one A100 80GB (rank 0), measured</text>
+
+  <!-- axis: 0..80 GB mapped to x 230..930 (700 px => 8.75 px/GB) -->
+  <line x1="230" y1="60" x2="230" y2="360" stroke="#888"/>
+  <line x1="230" y1="360" x2="930" y2="360" stroke="#888"/>
+  <g font-size="11" fill="#555" text-anchor="middle">
+    <text x="230" y="378">0</text>
+    <text x="317.5" y="378">10</text>
+    <text x="405" y="378">20</text>
+    <text x="492.5" y="378">30</text>
+    <text x="580" y="378">40</text>
+    <text x="667.5" y="378">50</text>
+    <text x="755" y="378">60</text>
+    <text x="842.5" y="378">70</text>
+    <text x="930" y="378">80 GB</text>
+  </g>
+  <!-- 80 GB cap line -->
+  <line x1="930" y1="60" x2="930" y2="360" stroke="#b03a2e" stroke-width="2" stroke-dasharray="6,4"/>
+  <text x="930" y="52" font-size="11" text-anchor="middle" fill="#b03a2e">80 GB card</text>
+
+  <!-- Row 1: 640x384 before denoise -->
+  <text x="220" y="104" font-size="13" text-anchor="end" fill="#111">640x384, before denoise</text>
+  <rect x="230" y="90" width="565" height="26" fill="#2e7d32"/>
+  <text x="512" y="108" font-size="12" fill="#ffffff" text-anchor="middle">64.5 GB allocated (69.0 GB reserved)</text>
+
+  <!-- Row 2: 640x384 peak -->
+  <text x="220" y="164" font-size="13" text-anchor="end" fill="#111">640x384, peak in run</text>
+  <rect x="230" y="150" width="695" height="26" fill="#f0a500"/>
+  <text x="680" y="168" font-size="12" fill="#111" text-anchor="end">79.5 GB (nvidia-smi)</text>
+
+  <!-- Row 3: 896x512 at OOM -->
+  <text x="220" y="224" font-size="13" text-anchor="end" fill="#111">896x512, at OOM (step 2)</text>
+  <rect x="230" y="210" width="681" height="26" fill="#b03a2e"/>
+  <text x="520" y="228" font-size="12" fill="#ffffff" text-anchor="middle">77.9 GB allocated; a further 1.0 GB request failed</text>
+
+  <!-- Row 4: expert estimate -->
+  <text x="220" y="284" font-size="13" text-anchor="end" fill="#111">Expert weights (estimate)</text>
+  <rect x="230" y="270" width="473" height="26" fill="#3a6ea5"/>
+  <text x="710" y="288" font-size="12" fill="#111">about 54 GB per GPU (FP8, ep = 2)</text>
+
+  <text x="20" y="330" font-size="11" fill="#555">Rows 1 and 2 are from the 640x384 run; row 3 is the PyTorch OOM message from the 896x512 run.</text>
+  <text x="20" y="346" font-size="11" fill="#555">The 640x384 run completed 100 steps without OOM. Non-expert weights are replicated on each GPU.</text>
+  <text x="20" y="400" font-size="12" fill="#333">Takeaway: on 80 GB cards the denoising activations, not the weights, decide whether 896x512 fits.</text>
+</svg>

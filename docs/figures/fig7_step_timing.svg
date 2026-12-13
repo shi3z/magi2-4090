@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="430" viewBox="0 0 980 430" font-family="Helvetica, Arial, sans-serif">
+  <rect width="980" height="430" fill="#ffffff"/>
+  <text x="20" y="28" font-size="18" font-weight="bold" fill="#111">Figure 7. Denoising time, 640x384 run (100 steps, 2x A100 80GB)</text>
+  <!-- axes: x = 100 + 8*step (0..100), y = 360 - 0.2333*seconds (0..1200 s) -->
+  <line x1="100" y1="80" x2="100" y2="360" stroke="#888"/>
+  <line x1="100" y1="360" x2="900" y2="360" stroke="#888"/>
+  <g font-size="11" fill="#555" text-anchor="middle">
+    <text x="100" y="378">0</text>
+    <text x="260" y="378">20</text>
+    <text x="420" y="378">40</text>
+    <text x="580" y="378">60</text>
+    <text x="740" y="378">80</text>
+    <text x="900" y="378">100</text>
+    
+  </g>
+  <g font-size="11" fill="#555" text-anchor="end">
+    <text x="92" y="294">300 s</text>
+    <text x="92" y="224">600 s</text>
+    <text x="92" y="154">900 s</text>
+    <text x="92" y="84">1200 s</text>
+  </g>
+  <text x="500" y="400" font-size="12" text-anchor="middle" fill="#333">denoising step</text>
+  <!-- cumulative elapsed time -->
+  <polyline fill="none" stroke="#3a6ea5" stroke-width="3" points="252.0,275.5 412.0,228.6 572.0,182.0 732.0,135.1 892.0,88.4 900.0,86.1"/>
+  <g fill="#3a6ea5">
+    <circle cx="252.0" cy="275.5" r="4"/>
+    <circle cx="412.0" cy="228.6" r="4"/>
+    <circle cx="572.0" cy="182.0" r="4"/>
+    <circle cx="732.0" cy="135.1" r="4"/>
+    <circle cx="892.0" cy="88.4" r="4"/>
+    <circle cx="900.0" cy="86.1" r="4"/>
+  </g>
+  <text x="242" y="242" font-size="12" fill="#111">step 19: 362 s</text>
+  <text x="562" y="148" font-size="12" fill="#111">step 59: 763 s</text>
+  <text x="890" y="52" font-size="12" fill="#111" text-anchor="end">step 100: 1174 s (19.6 min)</text>
+  <text x="20" y="418" font-size="11" fill="#555">Cumulative time from the tqdm log of the 640x384 run. The first step (about 3 min) includes compilation; steady state is 10.0 s per step.</text>
+</svg>

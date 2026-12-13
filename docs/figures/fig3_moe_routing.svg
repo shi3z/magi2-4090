@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="400" viewBox="0 0 980 400" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr3" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect width="980" height="400" fill="#ffffff"/>
+  <text x="20" y="28" font-size="18" font-weight="bold" fill="#111">Figure 3. Multi-head MoE routing (per token, per head)</text>
+
+  <rect x="20" y="170" width="150" height="60" rx="8" fill="#f2f6fb" stroke="#3a6ea5"/>
+  <text x="95" y="196" font-size="13" text-anchor="middle" fill="#111">Token hidden state</text>
+  <text x="95" y="214" font-size="11" text-anchor="middle" fill="#555">3072 dims</text>
+
+  <rect x="210" y="170" width="150" height="60" rx="8" fill="#f2f6fb" stroke="#3a6ea5"/>
+  <text x="285" y="196" font-size="13" text-anchor="middle" fill="#111">Split into 12 heads</text>
+  <text x="285" y="214" font-size="11" text-anchor="middle" fill="#555">256 dims each</text>
+
+  <!-- head lanes -->
+  <rect x="400" y="60" width="330" height="92" rx="8" fill="#fdf2f2" stroke="#b03a2e"/>
+  <text x="565" y="84" font-size="13" text-anchor="middle" fill="#111">Head h (one of 12): its own router</text>
+  <text x="565" y="104" font-size="12" text-anchor="middle" fill="#333">score = sigmoid(W_h x_h), over 256 experts</text>
+  <text x="565" y="124" font-size="12" text-anchor="middle" fill="#333">pick top-6 experts, normalize their weights</text>
+
+  <rect x="400" y="170" width="330" height="60" rx="8" fill="#fff6ea" stroke="#c77d1a"/>
+  <text x="565" y="196" font-size="13" text-anchor="middle" fill="#111">Expert FFN (SwiGLU)</text>
+  <text x="565" y="214" font-size="11" text-anchor="middle" fill="#555">256 to 1280 to 256, applied to 6 experts</text>
+
+  <rect x="400" y="250" width="330" height="50" rx="8" fill="#eef7ee" stroke="#2e7d32"/>
+  <text x="565" y="280" font-size="13" text-anchor="middle" fill="#111">Weighted sum, scaled by route_scale = 4.9</text>
+
+  <rect x="790" y="170" width="170" height="60" rx="8" fill="#f2f6fb" stroke="#3a6ea5"/>
+  <text x="875" y="196" font-size="13" text-anchor="middle" fill="#111">Concatenate heads</text>
+  <text x="875" y="214" font-size="11" text-anchor="middle" fill="#555">back to 3072 dims</text>
+
+  <!-- arrows -->
+  <line x1="170" y1="200" x2="208" y2="200" stroke="#444" stroke-width="2" marker-end="url(#arr3)"/>
+  <line x1="360" y1="200" x2="398" y2="106" stroke="#444" stroke-width="2" marker-end="url(#arr3)"/>
+  <line x1="360" y1="200" x2="398" y2="200" stroke="#444" stroke-width="2" marker-end="url(#arr3)"/>
+  <line x1="565" y1="152" x2="565" y2="168" stroke="#444" stroke-width="2" marker-end="url(#arr3)"/>
+  <line x1="565" y1="230" x2="565" y2="248" stroke="#444" stroke-width="2" marker-end="url(#arr3)"/>
+  <line x1="730" y1="275" x2="788" y2="200" stroke="#444" stroke-width="2" marker-end="url(#arr3)"/>
+
+  <!-- notes -->
+  <text x="20" y="340" font-size="12" fill="#333">Why per head: each 256-dim slice of a token is routed independently, so one token can use up to 12 x 6 = 72 expert evaluations.</text>
+  <text x="20" y="360" font-size="12" fill="#333">Expert weights are stored as [heads x experts, in, out]; expert parallelism splits this first dimension across GPUs.</text>
+  <text x="20" y="380" font-size="11" fill="#555">Routing bias: the checkpoint's EMA bias (expert_bias_ema) is copied into expert_bias at load time (default; MAGI2_ROUTER_BIAS_SOURCE=main keeps the raw bias).</text>
+</svg>
