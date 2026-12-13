@@ -7,6 +7,10 @@ changes that make it run on Ampere, a 2-GPU launcher, and one sample video produ
 **Sample:** [samples/fox_640x384_100steps.mp4](samples/fox_640x384_100steps.mp4) — 10 s, 640×384,
 125 frames, 100 denoising steps, with audio. Prompt: a red fox on a snowy path.
 
+<video src="https://github.com/shi3z/magi2-A100x2/raw/main/samples/fox_640x384_100steps.mp4" controls width="640">
+  Your browser does not support embedded video. <a href="samples/fox_640x384_100steps.mp4">Download the sample.</a>
+</video>
+
 ![Frame at 5 s of the sample](docs/figures/fox_640x384_frame5s.png)
 
 ---
