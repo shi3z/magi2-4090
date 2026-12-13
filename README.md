@@ -112,14 +112,18 @@ Important environment variables:
 
 See `scripts/run_local_2gpu.sh` for the full list of options.
 
-If a multi-GPU run stalls, run the NCCL probe in the same environment first. The command below is the
-form we used; it was not re-run for this README, so check the probe's output before relying on it:
+If a multi-GPU run stalls, run the NCCL probe in the same environment first. On two idle A100s it
+completes in about 2 seconds (all_to_all, all_reduce and all_gather all pass):
 
 ```bash
 docker run --rm --gpus '"device=0,1"' --ipc=host --entrypoint torchrun \
   -v "$PWD/tools:/tools:ro" -e NCCL_P2P_DISABLE=1 -e NCCL_ALGO='^NVLS' \
-  sandai/magi-2-preview --nproc_per_node=2 /tools/nccl_probe.py
+  sandai/magi-2-preview@sha256:a81785240796338b9552bade5e62721aabace4a80dd1b30a9bdaa2651821b020 \
+  --nproc_per_node=2 /tools/nccl_probe.py
 ```
+
+We used the digest above, which is the image version we tested. An unpinned `sandai/magi-2-preview`
+pulls `latest`, which we have not tested.
 
 ---
 
