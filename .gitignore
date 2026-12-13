@@ -25,6 +25,8 @@ output*/
 log_*.log
 *.mp4
 *.wav
+# Keep the published sample video
+!samples/*.mp4
 
 # Cache
 .cache/
