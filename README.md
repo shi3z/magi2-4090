@@ -9,7 +9,7 @@ The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula a
 **Sample (generated on one RTX 4090):**
 [samples/rtx4090_fox_640x384_100steps.mp4](samples/rtx4090_fox_640x384_100steps.mp4) — 10 s, 640×384,
 125 frames, 100 denoising steps, with audio. Prompt: `prompts/fox_structured.json` (a red fox in a
-snowy pine forest at dawn). 25.7 minutes end to end.
+snowy pine forest at dawn). 23.7 minutes end to end.
 
 <video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_640x384_100steps.mp4" controls width="640">
   Your browser does not support embedded video. <a href="samples/rtx4090_fox_640x384_100steps.mp4">Download the sample.</a>
@@ -23,7 +23,7 @@ snowy pine forest at dawn). 25.7 minutes end to end.
 
 | Item | Status |
 |---|---|
-| **640×384, 10 s (125 frames), 100 steps, with audio** | **Works. 25.7 min end to end: 19.8 min of denoising (11.9 s per step), 5.3 min loading experts from disk. 20.4 GiB peak VRAM, 78 GiB peak host RAM.** Text embeddings were cached. The sample above is this run. The first full run of the port took 36.5 min (18.4 s per step). |
+| **640×384, 10 s (125 frames), 100 steps, with audio** | **Works. 23.7 min end to end: 17.9 min of denoising (10.7 s per step), 5.3 min loading experts from disk. 20.4 GiB peak VRAM, 78 GiB peak host RAM.** Text embeddings were cached. The sample above is this run. The first full run of the port took 36.5 min (18.4 s per step). |
 | 448×256, 4 s (49 frames), 100 steps, with audio | Works. 7.9 s per step, 15.4 GiB peak VRAM. 29 min including a cold CPU text encode (7.8 min). |
 | 640×384, 10 s, CFG as one batch | **Out of memory.** The launcher runs the two CFG branches sequentially. |
 | 896×512, refiner to 1080p | Not tried. |
@@ -86,8 +86,9 @@ Main environment variables (full list in `scripts/run_local_4090.sh` and the por
 2. **Layer streaming.** A ring of two GPU buffers holds the layer being computed and the next one.
    Copies run on their own CUDA stream at 26.7 GB/s and are ordered against compute with events.
 3. **Decode to bf16 on the GPU, one head at a time.** A Triton kernel expands 256 experts into a
-   0.47 GiB scratch buffer, and the existing tensor-core MoE kernel runs on it. The decoder is
-   bit-exact against the repository's reference decoder.
+   0.47 GiB scratch buffer, bit-exact against the repository's reference decoder. A hand-written
+   CUDA kernel (`inference/flash_mh_moe/cuda/`) then runs the MoE on it at about 145 TFLOP/s; the
+   stock Triton kernel reaches about 100 and is the fallback when nvcc is missing.
 4. **bf16 compute, not FP8.** The 4090 does have FP8 tensor-core GEMM (`torch._scaled_mm`:
    up to 387 TFLOP/s against 195 for bf16), but FP8 needs both operands in FP8. Quantizing
    activations to FP8 costs 3.8 % relative error on random data, far above the 1e-3 used as the
@@ -106,11 +107,12 @@ The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula a
 | `inference/` | Model, sampler, pipeline, VAEs, text encoder. Upstream code with the A100 and 4090 changes. |
 | `inference/infra/streaming/` | 4090: NVFP4 host store, GPU layer ring, NVFP4→bf16 decoder, profiler. |
 | `inference/flash_mh_moe/triton/mh_moe_stream_fwd.py` | 4090: MoE forward over streamed experts. |
+| `inference/flash_mh_moe/cuda/` | 4090: hand-written CUDA MoE kernel (bf16 and NVFP4-reading variants), built by nvcc on first use. |
 | `inference/model/fused_ops.py`, `inference/model/sage_attention.py` | 4090: fused q/k, gate and mHC kernels (on by default in the launcher); SageAttention behind the sink (off by default). |
 | `configs/local/1gpu_4090.json` | Single-GPU layout (cp = ep = 1). `2gpu_preview.json` is the A100 layout. |
 | `scripts/setup_4090_env.sh`, `scripts/run_local_4090.sh` | Environment build and launcher for the 4090. |
 | `scripts/run_local_2gpu.sh` | Launcher for 2× A100 inside the upstream Docker image. |
-| `tools/probe_4090.py`, `test_stream_4090.py`, `test_layer_4090.py`, `test_fused_4090.py`, `compare_latents_4090.py`, `bench_moe_4090.py` | Hardware probe, correctness tests, latent comparison, MoE benchmark for the 4090. |
+| `tools/probe_4090.py`, `test_stream_4090.py`, `test_layer_4090.py`, `test_fused_4090.py`, `test_moe_cuda_4090.py`, `compare_latents_4090.py`, `bench_moe_4090.py` | Hardware probe, correctness tests, latent comparison, MoE benchmark for the 4090. |
 | `tools/nccl_probe.py`, `tools/check_nvfp4.py` | Multi-GPU transport check and NVFP4 decode check (A100). |
 | `prompts/` | Example and evaluation prompts. |
 | `samples/` | `rtx4090_*`: clip generated on the 4090. `a100x2_*`: reference clip from the 2× A100 run. |
@@ -163,6 +165,7 @@ python tools/test_stream_4090.py stream    # layer ring: data integrity, transfe
 python tools/test_layer_4090.py --layer 19 # one full DiT layer (mHC + sink attention + MoE)
 python tools/bench_moe_4090.py             # MoE kernel timings
 python tools/test_fused_4090.py --layer 0  # fused kernels vs the unfused path on a dense layer
+python tools/test_moe_cuda_4090.py --capture <moe_layerN.pt>  # CUDA MoE kernel vs the Triton one
 ```
 
 On a full DiT layer the streamed output differs from the resident one by 8.6e-4 (relative), which is
@@ -180,9 +183,9 @@ other by 0.104.
 
 - **Slow start.** The 57 GiB expert stack is read from disk on every run: 6 minutes on a SATA HDD.
   The first run of a prompt also spends several minutes in the CPU text encoder (cached afterwards).
-- **11.9 s per step at 640×384** with the fused kernels the launcher now enables (13.5 s without;
-  the 2× A100 port needs about 10 s). Per step: MoE GEMM 3.5 s, attention 3.4 s, dense GEMM 2.0 s,
-  decode 0.7 s, the rest 2.0 s. SageAttention (`MAGI2_ATTN_SAGE=fp8`) brings it to 10.5 s but is an
+- **10.7 s per step at 640×384** (the 2× A100 port needs about 10 s; the first version of this port
+  18.4 s). Per step, roughly: attention 3.4 s, MoE GEMM 2.3 s, dense GEMM 2.0 s, decode 0.7 s, the
+  rest 2.0 s. SageAttention (`MAGI2_ATTN_SAGE=fp8`) would take another 1.4 s off but is an
   approximation and is off by default.
 - **Runs do not reproduce bit for bit.** Two runs with the same seed differ by about 10 % in the
   latent after three steps: the MoE routers amplify rounding-level differences. See the correctness

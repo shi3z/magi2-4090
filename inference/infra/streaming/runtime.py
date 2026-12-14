@@ -3,7 +3,7 @@
 Environment:
 
   MAGI2_MOE_STREAM=1                 enable (set by scripts/run_local_4090.sh)
-  MAGI2_MOE_STREAM_BACKEND=chunk     chunk | fused   (see mh_moe_stream_fwd.py)
+  MAGI2_MOE_STREAM_BACKEND=chunk     chunk | cuda | cuda_nvfp4 | fused   (see mh_moe_stream_fwd.py)
   MAGI2_MOE_CHUNK_HEADS=1            heads decoded per chunk (chunk back end);
                                      scratch = heads * 0.5 GB
   MAGI2_STREAM_BUFFERS=2             GPU ring size, in layers (1.7 GB each)
@@ -82,6 +82,13 @@ class MoEStreamRuntime:
     def __init__(self, checkpoint_dir: str, device: torch.device | str, layers: list[int] | None = None) -> None:
         self.device = torch.device(device)
         self.backend = os.environ.get("MAGI2_MOE_STREAM_BACKEND", "chunk").strip().lower()
+        if self.backend in ("cuda", "cuda_nvfp4"):
+            from inference.flash_mh_moe.cuda import cuda_moe_available
+
+            ok, why = cuda_moe_available()
+            if not ok:
+                print(f"[magi2 stream] CUDA MoE kernel unavailable ({why}); using the Triton chunk kernel", flush=True)
+                self.backend = "chunk"
         self.chunk_heads = int(os.environ.get("MAGI2_MOE_CHUNK_HEADS", "1"))
         # Index only; the 61 GB host load is deferred to ensure_loaded() so that it can
         # happen after the text encoder has been released.

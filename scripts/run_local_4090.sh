@@ -65,7 +65,7 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 # Single-GPU expert streaming.
 export MAGI2_MOE_STREAM=1
 export MAGI2_MOE_FP8=0
-export MAGI2_MOE_STREAM_BACKEND="${MAGI2_MOE_STREAM_BACKEND:-chunk}"
+export MAGI2_MOE_STREAM_BACKEND="${MAGI2_MOE_STREAM_BACKEND:-cuda}"   # cuda (falls back to chunk without nvcc) | chunk | fused
 export MAGI2_MOE_CHUNK_HEADS="${MAGI2_MOE_CHUNK_HEADS:-1}"
 export MAGI2_STREAM_BUFFERS="${MAGI2_STREAM_BUFFERS:-2}"
 export MAGI2_STREAM_HOST="${MAGI2_STREAM_HOST:-auto}"

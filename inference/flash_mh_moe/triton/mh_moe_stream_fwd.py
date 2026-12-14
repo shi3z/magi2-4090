@@ -9,6 +9,12 @@ Two interchangeable back ends compute exactly the layer the stock kernel compute
            the scratch is 0.5 GB instead of 6 GB.  The decoded values are bit-identical
            to ``dequant_experts``, so this is the stock kernel on the stock numbers.
 
+``cuda``   Same as ``chunk`` with a hand-written CUDA kernel in place of the Triton one:
+           128-token tiles, activations and weight slices staged in shared memory
+           (inference/flash_mh_moe/cuda/mh_moe_chunk_fwd.cu).  About 145 TFLOP/s against
+           about 100.  Per-(token, expert) outputs agree with ``chunk`` to 2e-5.
+``cuda_nvfp4``  The same CUDA kernel decoding NVFP4 into its shared-memory staging buffers
+           itself: no decode pass and no bf16 scratch.  Bit-identical to ``cuda``.
 ``fused``  One kernel reads the packed bytes and block scales directly, decodes them
            in registers and feeds the tensor cores; no bf16 weight tensor exists at
            all.  Each byte holds the weights for an even and an odd input element, so
@@ -39,6 +45,7 @@ from inference.flash_mh_moe.triton.mh_moe_fwd import (
 from inference.infra.streaming.nvfp4_gpu import (
     e2m1_to_f32,
     e4m3_to_f32,
+    check_tileable,
     nvfp4_decode_to,
     tiled_scale_offset,
 )
@@ -336,6 +343,103 @@ class MoEScratch:
         self._bufs.clear()
 
 
+def _cuda_chunk_fwd(x, gather_ids, probs, expert_offsets, views, scratch, y, deterministic, on_last_launch) -> None:
+    """``cuda`` back end: decode one head at a time like ``chunk``, then the hand-written kernel
+    (inference/flash_mh_moe/cuda/mh_moe_chunk_fwd.cu) instead of the Triton one."""
+    from inference.flash_mh_moe.cuda import load_moe_kernel
+
+    lib = load_moe_kernel()
+    T = gather_ids.size(0)
+    _, num_heads, d_head = x.shape
+    num_experts = expert_offsets.size(0) - 1
+    experts_per_head = num_experts // num_heads
+    _, d_expert, _ = views.dims["W_gate"]
+    if (d_head, d_expert) != (lib.mh_moe_chunk_fwd_dims(0), lib.mh_moe_chunk_fwd_dims(1)):
+        raise ValueError(f"the CUDA MoE kernel is built for other dimensions than ({d_head}, {d_expert})")
+    if not _cuda_kernel_layout_ok(x, y, gather_ids, probs, expert_offsets):
+        raise ValueError("the CUDA MoE kernel got tensors of an unexpected dtype or layout")
+    tile = lib.mh_moe_chunk_fwd_tile()
+    wg = scratch.get("W_gate", (experts_per_head, d_expert, d_head), x.device)
+    wu = scratch.get("W_up", (experts_per_head, d_expert, d_head), x.device)
+    wd = scratch.get("W_down", (experts_per_head, d_head, d_expert), x.device)
+    tile_counts = (expert_offsets.diff() + tile - 1) // tile
+    cu_all = torch.zeros(num_heads, experts_per_head + 1, dtype=torch.int32, device=x.device)
+    cu_all[:, 1:] = torch.cumsum(tile_counts.view(num_heads, experts_per_head), dim=1, dtype=torch.int32)
+    grid = (T // num_heads + tile - 1) // tile + experts_per_head  # upper bound; surplus blocks return at once
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    for h in range(num_heads):
+        lo = h * experts_per_head
+        for attr, buf in (("W_gate", wg), ("W_up", wu), ("W_down", wd)):
+            _, out_dim, in_dim = views.dims[attr]
+            nvfp4_decode_to(buf, views.packed[attr], views.scales[attr], views.scale2[attr], lo, out_dim, in_dim)
+        if h == num_heads - 1 and on_last_launch is not None:
+            on_last_launch()  # the kernel below reads only the scratch, not the streamed slot
+        rc = lib.mh_moe_chunk_fwd_launch(
+            x.data_ptr(), wg.data_ptr(), wu.data_ptr(), wd.data_ptr(), y.data_ptr(),
+            gather_ids.data_ptr(), probs.data_ptr(), expert_offsets.data_ptr() + 8 * lo, cu_all[h].data_ptr(),
+            x.stride(0), x.stride(1), y.stride(0), y.stride(1),
+            lo, _log2(experts_per_head), experts_per_head, int(deterministic), grid, stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"mh_moe_chunk_fwd_launch failed with CUDA error {rc}")
+
+
+def _cuda_kernel_layout_ok(x, y, gather_ids, probs, expert_offsets) -> bool:
+    return bool(
+        x.dtype == torch.bfloat16 and x.stride(2) == 1 and y.dtype == torch.bfloat16 and y.stride(2) == 1
+        and x.stride(0) % 8 == 0 and x.stride(1) % 8 == 0 and x.data_ptr() % 16 == 0  # 16-byte cp.async
+        and y.stride(0) % 2 == 0 and y.stride(1) % 2 == 0 and y.data_ptr() % 4 == 0  # 32-bit compare-and-swap
+        and gather_ids.dtype == torch.int32 and gather_ids.is_contiguous()
+        and probs.dtype == torch.float32 and probs.is_contiguous()
+        and expert_offsets.dtype == torch.int64 and expert_offsets.is_contiguous()
+    )
+
+
+def cuda_nvfp4_supported(views) -> bool:
+    """The NVFP4-reading kernel loads packed bytes four at a time: the views must be 4-byte aligned."""
+    return all(views.packed[a].data_ptr() % 4 == 0 and views.packed[a].dtype == torch.uint8 for a in views.packed)
+
+
+def _cuda_nvfp4_fwd(x, gather_ids, probs, expert_offsets, views, y, deterministic, on_last_launch) -> None:
+    """``cuda_nvfp4`` back end: the hand-written kernel decoding NVFP4 into shared memory itself."""
+    from inference.flash_mh_moe.cuda import load_moe_kernel
+
+    lib = load_moe_kernel()
+    T = gather_ids.size(0)
+    _, num_heads, d_head = x.shape
+    num_experts = expert_offsets.size(0) - 1
+    experts_per_head = num_experts // num_heads
+    _, d_expert, _ = views.dims["W_gate"]
+    if (d_head, d_expert) != (lib.mh_moe_chunk_fwd_dims(0), lib.mh_moe_chunk_fwd_dims(1)):
+        raise ValueError(f"the CUDA MoE kernel is built for other dimensions than ({d_head}, {d_expert})")
+    if not _cuda_kernel_layout_ok(x, y, gather_ids, probs, expert_offsets) or not cuda_nvfp4_supported(views):
+        raise ValueError("the CUDA MoE kernel got tensors of an unexpected dtype, layout or alignment")
+    for attr in ("W_gate", "W_up", "W_down"):
+        _, out_dim, in_dim = views.dims[attr]
+        check_tileable(out_dim, in_dim)
+    tile = lib.mh_moe_chunk_fwd_tile()
+    tile_counts = (expert_offsets.diff() + tile - 1) // tile
+    cu_all = torch.zeros(num_heads, experts_per_head + 1, dtype=torch.int32, device=x.device)
+    cu_all[:, 1:] = torch.cumsum(tile_counts.view(num_heads, experts_per_head), dim=1, dtype=torch.int32)
+    grid = (T // num_heads + tile - 1) // tile + experts_per_head
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    pk, sc, s2 = views.packed, views.scales, views.scale2
+    for h in range(num_heads):  # one launch per head keeps that head's outputs in the L2 cache
+        lo = h * experts_per_head
+        rc = lib.mh_moe_nvfp4_fwd_launch(
+            x.data_ptr(), pk["W_gate"].data_ptr(), pk["W_up"].data_ptr(), pk["W_down"].data_ptr(),
+            sc["W_gate"].data_ptr(), sc["W_up"].data_ptr(), sc["W_down"].data_ptr(),
+            s2["W_gate"].data_ptr(), s2["W_up"].data_ptr(), s2["W_down"].data_ptr(), y.data_ptr(),
+            gather_ids.data_ptr(), probs.data_ptr(), expert_offsets.data_ptr() + 8 * lo, cu_all[h].data_ptr(),
+            x.stride(0), x.stride(1), y.stride(0), y.stride(1),
+            lo, _log2(experts_per_head), experts_per_head, int(deterministic), grid, stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"mh_moe_nvfp4_fwd_launch failed with CUDA error {rc}")
+    if on_last_launch is not None:
+        on_last_launch()  # every kernel that reads the streamed slot has been enqueued
+
+
 def _log2(v: int) -> int:
     lg = int(math.log2(v))
     if 1 << lg != v:
@@ -481,6 +585,10 @@ def mh_moe_stream_fwd(
                 num_stages=NUM_STAGES,
                 num_warps=NUM_WARPS,
             )
+    elif backend == "cuda":
+        _cuda_chunk_fwd(x, gather_ids, probs, expert_offsets, views, scratch, y, deterministic, on_last_launch)
+    elif backend == "cuda_nvfp4":
+        _cuda_nvfp4_fwd(x, gather_ids, probs, expert_offsets, views, y, deterministic, on_last_launch)
     else:
         raise ValueError(f"unknown MoE stream backend {backend!r}")
 
