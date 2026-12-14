@@ -12,7 +12,7 @@ The 2× A100 path is untouched. Everything here is behind `configs/local/1gpu_40
 | Run | Result |
 |---|---|
 | 448×256, 4 s (49 frames), 100 steps, audio | Works. 7.9 s/step, peak VRAM 15.4 GiB, 29 min end to end including a cold text encode. |
-| 640×384, 10 s (125 frames), 3 steps | Works. **18.3 s/step, peak VRAM 20.4 GiB** (sequential CFG). |
+| 640×384, 10 s (125 frames), 3 steps, after the decoder fix (section 6) | **13.4 s/step**, peak VRAM 20.4 GiB (sequential CFG, eager). 12.5 s/step with `MAGI2_COMPILE=1`. |
 | **640×384, 10 s (125 frames), 100 steps, audio** | **Works. 36.5 min end to end, 18.4 s/step, peak VRAM 20.4 GiB.** Section 8. |
 | 640×384, 10 s, CFG as one batch of 2 | **Out of memory.** Sequential CFG is required at this size. |
 
@@ -27,7 +27,7 @@ The only numerical differences from the existing path are listed in section 5.
 | PCIe | 16 GT/s ×16 under load (Gen4). Reports 2.5 GT/s when idle (link power management). |
 | CPU / RAM | Ryzen 9 5950X (32 threads), 125 GB |
 | Disk | SATA HDD. Cold sequential read of the checkpoint: **0.18 GB/s** |
-| Software | PyTorch 2.15.0+cu132, Triton 3.9.0, flash-attn 2.8.3 built from source, no Docker |
+| Software | PyTorch 2.15.0+cu132, **Triton 3.5.0** (pinned by MagiCompiler; see section 6), flash-attn 2.8.3 built from source, no Docker |
 | Host memcpy | 9.6–10.7 GB/s (does not scale with threads) |
 | H2D, 1.7 GB block | pageable 11.6 GB/s, **pinned 26.7 GB/s**, pinned async 26.7 GB/s |
 | H2D by block size (pinned async) | 1 MB: 20 GB/s, 16 MB: 25 GB/s, 256 MB: 26.7 GB/s |
@@ -110,28 +110,76 @@ Notes on the numbers:
 
 ## 6. Performance measurements
 
-### MoE layer in isolation (layer 19, 31 000 random tokens)
+### Where the time goes (Nsight Systems)
+
+`nsys profile -t cuda` over three denoising steps at 640×384, 10 s, sequential CFG, eager.
+GPU kernel time per denoising step:
+
+| Kernel | First version | After the decoder fix |
+|---|---|---|
+| NVFP4 → bf16 decode (`_nvfp4_decode_kernel`) | **5.7 s (30.5 %)** | 0.67 s (4.8 %) |
+| MoE GEMM (`_mh_moe_chunk_fwd_kernel`) | 3.4 s | 3.5 s (25.3 %) |
+| FlashAttention-2 (`flash_fwd_kernel`) | 3.4 s | 3.4 s (24.8 %) |
+| Dense bf16 GEMM (cuBLAS, two kernels) | 2.0 s | 2.0 s (14.6 %) |
+| Everything else (norms, top-k, cat, casts, mHC, fp32 router GEMM) | ~4 s | ~4 s |
+| **Step, wall clock** | **18.3 s** | **13.4 s** |
+
+The GPU is busy for essentially the whole step; the sum of kernel times equals the wall
+clock. Host-to-device copies run on their own stream and do not appear as stalls.
+
+### The decoder fix
+
+The first decoder wrote the even and odd elements of each row with two stride-2 stores.
+On this stack that cost 2.35 ms per 256 experts, 80 ms per layer. Interleaving in registers
+(`tl.interleave`) and issuing one contiguous store takes 0.25 ms, 9.7 ms per layer, and is
+bit-identical. Tile shape and warp count made no difference (sweep of 12 configurations).
+
+An earlier revision of this document reported 9.7 ms per layer for the *old* kernel. That
+was measured on Triton 3.9.0. Installing MagiCompiler's requirements replaced it with
+Triton 3.5.0, on which the same source was 8× slower and also lost the sign of −0.0 in
+`where(sign, -mag, mag)`. The sign is now OR-ed into the bit pattern, and the decoder is
+bit-exact against the reference on Triton 3.5.0. The 100-step sample in `samples/` was
+generated before this fix: its zero weights could carry the wrong sign, which does not change
+any product or sum that is not itself zero; the per-(token, expert) MoE outputs were
+bit-identical to the reference path in the same environment.
+
+### MoE layer in isolation (layer 19, real routing captured from a 640×384 run, Triton 3.5.0)
+
+31 426 tokens, 2 262 672 routed (token, expert) pairs, 4.45 TFLOP of GEMM.
 
 | Variant | Time | Extra GPU memory |
 |---|---|---|
-| Stock kernel, experts resident in bf16 (does not fit in a real run) | 74.6 ms | 6 GB |
-| `chunk`, 1 head per chunk (**default**) | 87.4 ms | 0.47 GiB |
-| `chunk`, 4 / 12 heads | 84.2 / 84.6 ms | 1.88 / 5.62 GiB |
-| `fused`, best block config | 245 ms | 0 |
+| Stock kernel, experts resident in bf16 (does not fit in a real run) | 47.5–49.7 ms (90–94 TFLOP/s) | 6 GB |
+| `chunk`, 1 head per chunk (**default**), decode included | 54.6–54.9 ms | 0.47 GiB |
+| `chunk`, 2 / 4 / 12 heads | 55.5 / 55.9 / 55.7 ms | 0.94 / 1.88 / 5.62 GiB |
 | NVFP4 → bf16 decode of a whole layer | 9.7 ms | — |
 
-Decoding costs 13 % over a resident layer; the fused kernel loses because in-kernel decode
-breaks the tensor-core inner loop.
+Streaming now costs 10–15 % over a fully resident layer. Block-configuration sweep of the
+chunk kernel (17 configurations): best 53.1 ms (`64,32,32,2,4`), default 55.0 ms; larger
+tiles exceed the 101 376 B shared-memory limit of sm_89 or are slower.
 
-### Full pipeline, 640×384, 10 s, sequential CFG
+For scale, cuBLAS bf16 on the same shapes reaches 180 TFLOP/s for one 32 k-row product and
+135–143 TFLOP/s for batches of 512–1024 rows per expert. Feeding the kernel activations
+pre-sorted into routed order (contiguous rows instead of a gather) did not help
+(56.3 vs 54.6 ms) and was not kept. The `fused` back end was 245 ms on Triton 3.9.0 and
+was not re-measured.
+
+### Compile mode
+
+`MAGI2_COMPILE=1` (magi_compile on the transformer block) works with expert streaming:
+12.3–12.6 s/step instead of 13.4, 21.7 GiB peak instead of 20.4, and 144 s of extra
+compile time in the first step of a run. Its output was not compared against eager
+mode, so the launcher still defaults to eager.
+
+### Transfer
 
 | Quantity | Value |
 |---|---|
-| Step time | 18.3 s (22.8 s with per-module profiling on) |
-| MoE (profiled) | 14.1 s per step, 72 calls |
-| Attention (profiled) | 5.7 s per step, of which 3.6 s in the FA2 kernel |
-| Expert transfer | 113.9 GiB per step (the stack twice, once per CFG branch), 4.58 s on the copy stream, 26.7 GB/s |
-| Compute stream waiting for weights | ~0 after the first layer (0.14 s over 3 profiled steps) |
+| Expert transfer per step | 113.9 GiB (the stack twice, once per CFG branch), 4.58 s on the copy stream, 26.7 GB/s |
+| Compute stream waiting for weights | ~0 after the first layer |
+
+With the faster decoder a MoE layer plus its attention still takes about 90 ms of GPU time
+per CFG branch, against 64 ms to copy the next layer, so the copy stays hidden.
 
 ### Which experts to transfer
 
@@ -147,10 +195,15 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
   57 GiB pinned plus 57 GiB cached does not fit in 125 GB.
 - **PCIe.** Sequential CFG moves the stack twice per step: 4.6 s of copy per step at
   26.7 GB/s, 7.6 minutes per 100 steps. At 640×384 it is hidden behind compute. At 448×256
-  it is not: 7.0 s/step sequential vs 3.9 s/step batched, with 4.6 / 2.3 s of copy.
-- **MoE compute.** In the pipeline a MoE call takes roughly twice the isolated benchmark.
-  Not yet explained; routing on real inputs is much more skewed than the random routing
-  of the benchmark (one expert can receive 23 k of 31 k tokens).
+  it is not: 7.0 s/step sequential vs 3.9 s/step batched, with 4.6 / 2.3 s of copy
+  (measured before the decoder fix).
+- **GPU compute.** After the decoder fix the step is compute-bound: MoE GEMM 3.5 s,
+  attention 3.4 s, dense GEMM 2.0 s, many small kernels ~4 s. The MoE kernel runs at about
+  95 TFLOP/s where cuBLAS reaches 135–180 on the same shapes.
+- **Where host RAM and expert representation stand.** Neither VRAM nor PCIe limits speed at
+  640×384. Keeping frequently used experts decoded on the GPU could save at most the
+  remaining decode time (0.67 s per step, 5 %). Moving more to host RAM would matter for
+  batched CFG or larger frames, not for this configuration.
 - **Text encoder on CPU.** 360 s + 109 s for the two prompts of one sample, once per prompt
   (cached afterwards).
 - **VRAM.** 20.4 GiB peak at 640×384, 10 s. 896×512 has not been tried and is not expected
@@ -158,7 +211,7 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
 - **Build memory.** Compiling flash-attn with its defaults used 107 GB of RAM here and
   triggered `systemd-oomd`. `setup_4090_env.sh` builds one architecture with few jobs.
 
-## 8. Full run: 640×384, 10 s, 125 frames, 100 steps
+## 8. Full run: 640×384, 10 s, 125 frames, 100 steps (before the decoder fix)
 
 `scripts/run_local_4090.sh --prompt-file prompts/fox_structured.json --num-inference-steps 100`,
 text embeddings already cached, eager mode, sequential CFG. Output:
@@ -182,10 +235,10 @@ checked by eye only.
 
 ## 9. Not done
 
-- Explaining and removing the MoE slowdown on skewed routing (block-config sweep on real
-  routing, per-head scheduling).
+- Closing the gap between the MoE kernel and cuBLAS; trimming the many small kernels.
+- Comparing compile-mode output with eager output.
 - Batched CFG at 448×256 by default (it fits and is 1.8× faster there).
-- `magi_compile` / CUDA Graphs: all runs here are eager.
+- CUDA Graphs.
 - Refiner to 1080p.
 - A numerical comparison of final videos against the A100 output. Only prompt fidelity
   was checked by eye.

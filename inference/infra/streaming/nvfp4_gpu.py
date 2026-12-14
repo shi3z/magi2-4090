@@ -41,7 +41,9 @@ def e2m1_to_f32(code):
     # 4*|v|: subnormal codes 0,1 -> 0,2; normal codes -> (2 + mantissa) << exponent.
     x4 = tl.where(m < 2, m * 2, (2 + (m & 1)) << (m >> 1))
     mag = x4.to(tl.float32) * 0.25
-    return tl.where((code & 8) != 0, -mag, mag)
+    # The sign is OR-ed into the bit pattern: ``where(sign, -mag, mag)`` loses the sign of
+    # -0.0 on Triton 3.5 (codes 8 and 0 must stay distinguishable to match the reference).
+    return (mag.to(tl.int32, bitcast=True) | ((code & 8) << 28)).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -52,7 +54,7 @@ def e4m3_to_f32(byte):
     normal = (((exp + 120) << 23) | (man << 20)).to(tl.float32, bitcast=True)
     subnormal = man.to(tl.float32) * 0.001953125  # man * 2**-9
     mag = tl.where(exp == 0, subnormal, normal)
-    return tl.where((byte & 128) != 0, -mag, mag)
+    return (mag.to(tl.int32, bitcast=True) | ((byte & 128) << 24)).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -71,7 +73,6 @@ def _nvfp4_decode_kernel(
     expert_base,
     stride_o_e,
     stride_o_out,
-    stride_o_in,
     OUT: tl.constexpr,
     IN_HALF: tl.constexpr,
     N_CB: tl.constexpr,
@@ -92,9 +93,11 @@ def _nvfp4_decode_kernel(
     hi = e2m1_to_f32(packed >> 4) * scale * s2
     lo = e2m1_to_f32(packed & 15) * scale * s2
 
-    base = out_ptr + e_local * stride_o_e + rows[:, None] * stride_o_out
-    tl.store(base + (cols * 2)[None, :] * stride_o_in, hi.to(out_ptr.dtype.element_ty))
-    tl.store(base + (cols * 2 + 1)[None, :] * stride_o_in, lo.to(out_ptr.dtype.element_ty))
+    # One contiguous store of the interleaved row.  Two stride-2 stores (even / odd elements)
+    # are 9x slower on an RTX 4090: 2.35 ms vs 0.25 ms per 256 experts (measured, bit-identical).
+    both = tl.interleave(hi, lo).to(out_ptr.dtype.element_ty)
+    out_cols = tl.program_id(2) * (COLS * 2) + tl.arange(0, COLS * 2)
+    tl.store(out_ptr + e_local * stride_o_e + rows[:, None] * stride_o_out + out_cols[None, :], both)
 
 
 def check_tileable(out_dim: int, in_dim: int) -> None:
@@ -120,6 +123,8 @@ def nvfp4_decode_to(
     ``packed`` and ``block_scales`` are flat uint8 views of the whole layer; ``scale2`` is fp32 [E].
     """
     n = out.shape[0]
+    if out.stride(2) != 1:
+        raise ValueError("nvfp4_decode_to: the last dimension of `out` must be contiguous")
     _nvfp4_decode_kernel[(n, out_dim // _ROWS, (in_dim // 2) // _COLS)](
         packed,
         block_scales,
@@ -128,7 +133,6 @@ def nvfp4_decode_to(
         expert_base,
         out.stride(0),
         out.stride(1),
-        out.stride(2),
         OUT=out_dim,
         IN_HALF=in_dim // 2,
         N_CB=(in_dim // 16) // 4,

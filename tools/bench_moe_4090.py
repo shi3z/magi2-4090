@@ -50,7 +50,10 @@ def main() -> None:
     ap.add_argument("--layer", type=int, default=19)
     ap.add_argument("--tokens", type=int, default=31000)
     ap.add_argument("--inputs", help=".pt with captured MoE inputs {layerN: [S, 12, 256]}")
+    ap.add_argument("--capture", help="moe_layerN.pt saved by MAGI2_MOE_CAPTURE: real inputs and routing")
     ap.add_argument("--sweep", action="store_true", help="sweep kernel block configurations")
+    ap.add_argument("--chunk-sweep", action="store_true", help="sweep block configurations of the chunk back end")
+    ap.add_argument("--no-fused", action="store_true")
     ap.add_argument("--no-stock", action="store_true", help="skip the 6 GB resident reference")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--json")
@@ -76,28 +79,37 @@ def main() -> None:
         dims[attr] = blob.dims(attr)
     views = LayerViews(layer, packed, scales, scale2, dims)
 
-    if args.inputs:
+    cap = torch.load(args.capture, map_location=DEV) if args.capture else None
+    if cap is not None:
+        if cap["layer"] != layer:
+            raise SystemExit(f"capture is of layer {cap['layer']}; pass --layer {cap['layer']}")
+        x = cap["x_heads"].to(torch.bfloat16)
+    elif args.inputs:
         x = torch.load(args.inputs, map_location=DEV)[f"layer{layer}"].to(torch.bfloat16)
     else:
         g = torch.Generator(device=DEV).manual_seed(0)
         x = torch.randn(args.tokens, 12, 256, generator=g, device=DEV).to(torch.bfloat16)
     S = x.shape[0]
-    gate, bias = _load_router(args.ckpt, layer)
-    res: dict = {"layer": layer, "tokens": S, "gpu": torch.cuda.get_device_name(0)}
+    res: dict = {"layer": layer, "tokens": S, "gpu": torch.cuda.get_device_name(0), "triton": __import__("triton").__version__,
+                 "routing_source": "capture" if cap is not None else "router on given inputs"}
 
-    # ── routing phases ──
-    def route():
-        logits = torch.einsum("shd,hed->hse", x.float(), gate.view(12, 256, -1).float())
-        return compute_topk_probs_and_indices(
-            router_logits=logits, top_k=6, score_func="sigmoid", expert_bias=bias.view(12, 256), route_norm=True
+    if cap is not None:
+        gather_ids, probs, offsets = cap["gather_ids"], cap["probs"], cap["expert_offsets"]
+    else:
+        gate, bias = _load_router(args.ckpt, layer)
+
+        def route():
+            logits = torch.einsum("shd,hed->hse", x.float(), gate.view(12, 256, -1).float())
+            return compute_topk_probs_and_indices(
+                router_logits=logits, top_k=6, score_func="sigmoid", expert_bias=bias.view(12, 256), route_norm=True
+            )
+
+        res["route_ms"] = round(timeit(route, args.reps), 2)
+        probs_k, idx_k = route()
+        res["sort_ms"] = round(
+            timeit(lambda: flash_mh_moe_global_sort(topk_probs=probs_k * 4.9, topk_indices=idx_k, num_experts=256), args.reps), 2
         )
-
-    res["route_ms"] = round(timeit(route, args.reps), 2)
-    probs_k, idx_k = route()
-    res["sort_ms"] = round(
-        timeit(lambda: flash_mh_moe_global_sort(topk_probs=probs_k * 4.9, topk_indices=idx_k, num_experts=256), args.reps), 2
-    )
-    gather_ids, probs, offsets = flash_mh_moe_global_sort(topk_probs=probs_k * 4.9, topk_indices=idx_k, num_experts=256)
+        gather_ids, probs, offsets = flash_mh_moe_global_sort(topk_probs=probs_k * 4.9, topk_indices=idx_k, num_experts=256)
     counts = offsets.diff().view(12, 256)
     res["routing"] = {
         "pairs": int(gather_ids.numel()),
@@ -168,7 +180,21 @@ def main() -> None:
         torch.cuda.empty_cache()
         print(f"chunk{chunk_heads}", res[f"chunk{chunk_heads}_ms"], flush=True)
 
-    fused_cfgs = ["64,32,16,1,4"]
+    if args.chunk_sweep:
+        res["chunk_sweep"] = {}
+        for cfg in ("64,64,32,2,4", "64,64,32,1,4", "64,64,32,3,4", "64,64,64,2,4", "64,128,32,2,4", "32,64,32,2,4",
+                    "32,64,32,2,2", "64,64,32,2,8", "128,64,32,1,8", "64,32,32,2,4", "64,64,16,2,4", "64,256,32,1,4",
+                    "64,64,64,1,4", "32,64,64,2,4", "64,128,64,1,4", "128,64,32,1,4", "64,128,32,1,4"):
+            os.environ["MAGI2_MOE_BLOCK_CONFIG"] = cfg
+            fn = lambda: mh_moe_stream_fwd(x, gather_ids, probs, offsets, views, scratch, backend="chunk", chunk_heads=1)
+            try:
+                res["chunk_sweep"][cfg] = round(timeit(fn, args.reps), 2)
+            except Exception as exc:
+                res["chunk_sweep"][cfg] = f"error: {type(exc).__name__}: {str(exc)[:60]}"
+            print("chunk cfg", cfg, res["chunk_sweep"][cfg], flush=True)
+        os.environ.pop("MAGI2_MOE_BLOCK_CONFIG", None)
+
+    fused_cfgs = [] if args.no_fused else ["64,32,16,1,4"]
     if args.sweep:
         fused_cfgs += ["64,32,16,2,4", "128,32,16,1,8", "64,64,16,1,4", "64,32,32,1,4", "128,64,16,1,8",
                        "32,32,16,1,4", "64,16,16,1,4", "128,32,32,1,8", "64,32,16,1,8"]
