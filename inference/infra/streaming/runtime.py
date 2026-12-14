@@ -90,6 +90,8 @@ class MoEStreamRuntime:
         self.scratch = MoEScratch()
         self.profile = MoEProfile() if os.environ.get("MAGI2_MOE_PROFILE", "0") == "1" else None
         self.deterministic = os.environ.get("MAGI2_DETERMINISTIC", "0") == "1"
+        self._capture_dir = os.environ.get("MAGI2_MOE_CAPTURE", "")
+        self._capture_layers = {int(v) for v in os.environ.get("MAGI2_MOE_CAPTURE_LAYERS", "19").split(",") if v}
 
     def ensure_loaded(self) -> None:
         """Load the NVFP4 stack into host memory and create the GPU ring, if not done yet."""
@@ -122,6 +124,15 @@ class MoEStreamRuntime:
         if self.streamer is None:
             self.ensure_loaded()
         self.streamer.restore_gpu_buffers()
+        if self._capture_dir and layer in self._capture_layers:
+            # Real routing for tools/bench_moe_4090.py --capture (first call of each layer).
+            self._capture_layers.discard(layer)
+            os.makedirs(self._capture_dir, exist_ok=True)
+            torch.save(
+                {"layer": layer, "x_heads": x_heads.cpu(), "gather_ids": gather_ids.cpu(),
+                 "probs": probs.cpu(), "expert_offsets": expert_offsets.cpu()},
+                os.path.join(self._capture_dir, f"moe_layer{layer}.pt"),
+            )
         prof = self.profile
         if prof is not None:
             torch.cuda.synchronize(self.device)

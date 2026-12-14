@@ -13,7 +13,7 @@ The 2× A100 path is untouched. Everything here is behind `configs/local/1gpu_40
 |---|---|
 | 448×256, 4 s (49 frames), 100 steps, audio | Works. 7.9 s/step, peak VRAM 15.4 GiB, 29 min end to end including a cold text encode. |
 | 640×384, 10 s (125 frames), 3 steps | Works. **18.3 s/step, peak VRAM 20.4 GiB** (sequential CFG). |
-| 640×384, 10 s, 100 steps, audio | See section 8. |
+| **640×384, 10 s (125 frames), 100 steps, audio** | **Works. 36.5 min end to end, 18.4 s/step, peak VRAM 20.4 GiB.** Section 8. |
 | 640×384, 10 s, CFG as one batch of 2 | **Out of memory.** Sequential CFG is required at this size. |
 
 The model, weights, routing, attention sinks, mHC, sampler and CFG formula are unchanged.
@@ -160,7 +160,25 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
 
 ## 8. Full run: 640×384, 10 s, 125 frames, 100 steps
 
-Filled in from `output_4090/logs/t5c_steps.jsonl` after the run; see the README status table.
+`scripts/run_local_4090.sh --prompt-file prompts/fox_structured.json --num-inference-steps 100`,
+text embeddings already cached, eager mode, sequential CFG. Output:
+`samples/rtx4090_fox_640x384_100steps.mp4` (125 frames, 44.1 kHz audio).
+
+| Quantity | Value |
+|---|---|
+| Wall clock, process start to exit | **36 min 28 s** |
+| Denoising, 100 steps | 1838 s (median 18.36 s/step, max 20.2 s) |
+| Expert stack, disk → pinned RAM | 318 s (0.19 GB/s) |
+| Dense weights to GPU, VAE decode, encode, startup | remainder, about 30 s |
+| Text encoding | 0 s (cache hit). Cold: 7.8 min on the CPU. |
+| Peak VRAM allocated / reserved | 20.4 / 22.4 GiB |
+| Peak host RSS | 78 GiB |
+| H2D volume | 11.4 TiB over 7200 layer copies, 458 s on the copy stream, 26.7 GB/s |
+| Compute stream waiting for weights | 0.06 s in total (first layer only) |
+
+The 2× A100 port needs about 10 s per step at the same size (19.6 min of denoising).
+The clip shows the prompted scene (fox, snowy pine forest, dawn, breath steam); it was
+checked by eye only.
 
 ## 9. Not done
 

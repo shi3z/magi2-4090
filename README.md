@@ -7,15 +7,15 @@ are streamed to the GPU one layer at a time; everything else is resident. No Doc
 The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula are unchanged.
 
 **Sample (generated on one RTX 4090):**
-[samples/rtx4090_fox_448x256_100steps.mp4](samples/rtx4090_fox_448x256_100steps.mp4) — 4 s, 448×256,
-49 frames, 100 denoising steps, with audio. Prompt: `prompts/fox_structured.json` (a red fox in a
-snowy pine forest at dawn).
+[samples/rtx4090_fox_640x384_100steps.mp4](samples/rtx4090_fox_640x384_100steps.mp4) — 10 s, 640×384,
+125 frames, 100 denoising steps, with audio. Prompt: `prompts/fox_structured.json` (a red fox in a
+snowy pine forest at dawn). 36.5 minutes end to end.
 
-<video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_448x256_100steps.mp4" controls width="448">
-  Your browser does not support embedded video. <a href="samples/rtx4090_fox_448x256_100steps.mp4">Download the sample.</a>
+<video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_640x384_100steps.mp4" controls width="640">
+  Your browser does not support embedded video. <a href="samples/rtx4090_fox_640x384_100steps.mp4">Download the sample.</a>
 </video>
 
-![Frame at 2 s of the RTX 4090 sample](docs/figures/rtx4090_fox_448x256_frame2s.png)
+![Frame at 5 s of the RTX 4090 sample](docs/figures/rtx4090_fox_640x384_frame5s.png)
 
 ---
 
@@ -23,12 +23,11 @@ snowy pine forest at dawn).
 
 | Item | Status |
 |---|---|
-| 448×256, 4 s (49 frames), 100 steps, with audio | Works. 7.9 s per step, 15.4 GiB peak VRAM. |
-| 640×384, 10 s (125 frames), 3 steps | Works. **18.3 s per step, 20.4 GiB peak VRAM.** |
-| 640×384, 10 s, 100 steps, with audio | Run in progress when this was written; result to be added here. |
+| **640×384, 10 s (125 frames), 100 steps, with audio** | **Works. 36.5 min end to end: 30.6 min of denoising (18.4 s per step), 5.3 min loading experts from disk. 20.4 GiB peak VRAM, 78 GiB peak host RAM.** Text embeddings were cached. |
+| 448×256, 4 s (49 frames), 100 steps, with audio | Works. 7.9 s per step, 15.4 GiB peak VRAM. 29 min including a cold CPU text encode (7.8 min). |
 | 640×384, 10 s, CFG as one batch | **Out of memory.** The launcher runs the two CFG branches sequentially. |
 | 896×512, refiner to 1080p | Not tried. |
-| Quality vs. the A100 or upstream output | Not compared numerically. The 448×256 sample matches its prompt. |
+| Quality vs. the A100 or upstream output | Not compared numerically. The samples match their prompt. |
 
 Numbers come from one host (Ryzen 9 5950X, 125 GB RAM, PCIe Gen4, SATA HDD) and single runs.
 They are not a benchmark. Design, memory budget, tests and measurements:
