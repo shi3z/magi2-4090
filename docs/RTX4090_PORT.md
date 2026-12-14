@@ -15,7 +15,7 @@ The 2× A100 path is untouched. Everything here is behind `configs/local/1gpu_40
 | 640×384, 10 s (125 frames), 3 steps, after the decoder fix (section 6) | **13.4 s/step**, peak VRAM 20.4 GiB (sequential CFG, eager). 12.5 s/step with `MAGI2_COMPILE=1`. |
 | 640×384, 10 s, 3 steps: fused kernels (section 6) | 11.9 s/step, peak VRAM 20.4 GiB (sequential CFG, eager). |
 | Same, plus the CUDA MoE kernel reading NVFP4 and the top-k kernel (section 6) | **9.95 s/step**, peak VRAM 19.9 GiB. The launcher default. |
-| Launcher defaults + SageAttention FP8 (`MAGI2_ATTN_SAGE=fp8`; approximate, off by default) | 8.6 s/step over 3 steps (8.57, 8.63), peak VRAM 19.9 GiB; 3-step latent vs the eager reference 0.109 (two reference runs: 0.104). No 100-step run in this configuration; with the Triton MoE kernel it was 10.5 s/step and 23.3 min end to end. |
+| Launcher defaults + SageAttention FP8 (`MAGI2_ATTN_SAGE=fp8`; approximate, off by default) | **8.7 s/step (median 8.68) over 100 steps, 20.3 min end to end, 869 s of denoising**, peak VRAM 19.9 GiB. 3-step latent vs the eager reference 0.109 (two reference runs: 0.104). Section 8. |
 | **640×384, 10 s (125 frames), 100 steps, audio**, launcher defaults | **Works. 22.6 min end to end, 10.0 s/step (median 10.04), 1005 s of denoising, peak VRAM 19.9 GiB.** Section 8. |
 | Same, fused kernels but the Triton MoE kernel | 25.7 min end to end, 11.9 s/step, 1190 s of denoising. |
 | Same, decoder fix only (no fused kernels) | 28.3 min end to end, 13.5 s/step, 1349 s of denoising. |
@@ -453,7 +453,7 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
 - **What 9.5 s/step would take.** The target was not reached: 10.0 s. No single exact item
   worth half a second is left in the measurements. The MoE kernel still spends about a
   third of its time outside the tensor cores, and 9 % of its tile rows are padding.
-  SageAttention FP8 crosses the line (8.6 s/step over 3 steps together with the kernels
+  SageAttention FP8 crosses the line (8.68 s/step over 100 steps together with the kernels
   above), but it is an approximation: 4.5e-3 on a dense layer, above the 1e-3 criterion,
   and its 3-step latent is 0.109 from the reference where two exact runs are 0.104 apart.
   It stays off by default.
@@ -495,6 +495,14 @@ carry an audio track (mean −35.6 dB, peak −11.3 dB in the last); they were c
 only, and the audio was not listened to. As section 5 explains, the runs are different
 samples of the same prompt, not reproductions of one another: the last two clips compare at
 PSNR 29.9 dB / SSIM 0.942, like any two exact runs.
+
+**The same run with SageAttention FP8** (`MAGI2_ATTN_SAGE=fp8` on top of the launcher
+defaults): 20 min 19 s end to end, 869 s of denoising, median 8.68 s/step, peak VRAM
+19.9 GiB. The clip shows the same scene and motion as the default run (three frames
+compared by eye); against the default run it measures PSNR 34.0 dB / SSIM 0.967, closer
+than two exact runs are to each other (29.9 dB / 0.942). Audio is present at a similar
+level (mean −35.6 dB, peak −12.2 dB) and was not listened to. One prompt and one seed;
+the layer-level error of 4.5e-3 stands, so the flag stays off by default.
 
 ## 9. Not done
 
