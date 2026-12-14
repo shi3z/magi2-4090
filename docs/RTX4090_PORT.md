@@ -14,7 +14,7 @@ The 2× A100 path is untouched. Everything here is behind `configs/local/1gpu_40
 | 448×256, 4 s (49 frames), 100 steps, audio | Works. 7.9 s/step, peak VRAM 15.4 GiB, 29 min end to end including a cold text encode. |
 | 640×384, 10 s (125 frames), 3 steps, after the decoder fix (section 6) | **13.4 s/step**, peak VRAM 20.4 GiB (sequential CFG, eager). 12.5 s/step with `MAGI2_COMPILE=1`. |
 | 640×384, 10 s, 3 steps, with fused kernels (section 6) | **11.9 s/step**, peak VRAM 20.4 GiB (sequential CFG, eager). The launcher default. |
-| Same, plus SageAttention FP8 (approximate, off by default) | 10.5 s/step. |
+| Same, plus SageAttention FP8 (approximate, off by default) | 10.5 s/step; 100 steps in 23.3 min end to end. |
 | **640×384, 10 s (125 frames), 100 steps, audio**, launcher defaults | **Works. 25.7 min end to end, 11.9 s/step (median 11.89), 1190 s of denoising, peak VRAM 20.4 GiB.** Section 8. |
 | Same, decoder fix only (no fused kernels) | 28.3 min end to end, 13.5 s/step, 1349 s of denoising. |
 | Same, first version | 36.5 min end to end, 18.4 s/step, 1838 s of denoising. |
@@ -248,9 +248,24 @@ same sink correction applies.
 That is 1.3–1.7× on the kernel, not 2×, and the layer error is 4–5× that of the fused
 kernels. In the pipeline, FP8 PV with the fused kernels gives **10.5 s/step** (11.9 without),
 and its 3-step latent is as close to the eager reference (0.091) as a second eager run is
-(0.104) — which says only that three steps cannot tell them apart. It stays off by default
-because it is an approximation at the kernel level; a 100-step comparison by eye is the
-missing evidence.
+(0.104) — which says only that three steps cannot tell them apart. It is an approximation
+at the kernel level.
+
+A 100-step run with it (same prompt and seed as section 8): 23 min 19 s end to end, 1047 s
+of denoising, median 10.46 s/step, 20.4 GiB peak. The clip shows the same scene, the same
+fox and the same motion as the default run; details differ by a few pixels.
+
+| 100-step clip compared with the launcher-default clip | PSNR | SSIM |
+|---|---|---|
+| Decoder fix only (no fused kernels; another exact run) | 30.7 dB | 0.950 |
+| SageAttention FP8 + fused kernels | 29.0 dB | 0.926 |
+
+One pair each, so this is an indication, not a measurement of the distribution: Sage lands
+somewhat further from the default run than a second exact run does. The final latents of
+the Sage and default runs differ by 0.161 (cosine 0.987); there is no second exact latent
+at 100 steps to compare that with. **It stays off by default**: it is an approximation at
+the kernel level, and whether 1.4 s per step is worth it is a decision for whoever uses the
+output.
 
 ### MoE GEMM: what was tried
 
@@ -403,7 +418,8 @@ samples of the same prompt, not reproductions of one another.
 - A CUDA MoE kernel that stages operands in shared memory (the only identified exact item
   worth more than half a second).
 - Sharing one NVFP4 decode between the two CFG branches of a layer; a dedicated top-k kernel.
-- A 100-step run with SageAttention to judge it by eye.
+- Enough 100-step pairs to say whether SageAttention is distinguishable from run-to-run
+  variation (one pair was compared, section 6).
 - FP8 dense GEMM (`torch._scaled_mm`): available and up to 2× faster, not wired in because
   it quantizes activations.
 - Step caches (TeaCache, first-block cache): they skip model evaluations and change the
