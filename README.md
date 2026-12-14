@@ -188,8 +188,8 @@ other by 0.104.
 - **10.0 s per step at 640×384**, the same as the 2× A100 port (about 10 s); the first version of
   this port needed 18.4 s. Attention is now the largest part (3.4 s per step), then dense GEMM
   (2.0 s) and the MoE (about 2.3 s including decode). The target of 9.5 s was not reached with
-  exact kernels. SageAttention (`MAGI2_ATTN_SAGE=fp8`) took 1.4 s off in an earlier
-  configuration but is an approximation and is off by default.
+  exact kernels. SageAttention (`MAGI2_ATTN_SAGE=fp8`) brings the step to 8.6 s (measured over
+  3 steps) but is an approximation (4.5e-3 on a dense layer) and is off by default.
 - **Runs do not reproduce bit for bit.** Two runs with the same seed differ by about 10 % in the
   latent after three steps: the MoE routers amplify rounding-level differences. See the correctness
   section of the technical notes.

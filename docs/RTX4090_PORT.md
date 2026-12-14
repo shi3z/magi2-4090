@@ -15,7 +15,7 @@ The 2× A100 path is untouched. Everything here is behind `configs/local/1gpu_40
 | 640×384, 10 s (125 frames), 3 steps, after the decoder fix (section 6) | **13.4 s/step**, peak VRAM 20.4 GiB (sequential CFG, eager). 12.5 s/step with `MAGI2_COMPILE=1`. |
 | 640×384, 10 s, 3 steps: fused kernels (section 6) | 11.9 s/step, peak VRAM 20.4 GiB (sequential CFG, eager). |
 | Same, plus the CUDA MoE kernel reading NVFP4 and the top-k kernel (section 6) | **9.95 s/step**, peak VRAM 19.9 GiB. The launcher default. |
-| Fused kernels + SageAttention FP8 (approximate, off by default), Triton MoE kernel | 10.5 s/step; 100 steps in 23.3 min end to end. Not yet run together with the CUDA MoE kernel. |
+| Launcher defaults + SageAttention FP8 (`MAGI2_ATTN_SAGE=fp8`; approximate, off by default) | 8.6 s/step over 3 steps (8.57, 8.63), peak VRAM 19.9 GiB; 3-step latent vs the eager reference 0.109 (two reference runs: 0.104). No 100-step run in this configuration; with the Triton MoE kernel it was 10.5 s/step and 23.3 min end to end. |
 | **640×384, 10 s (125 frames), 100 steps, audio**, launcher defaults | **Works. 22.6 min end to end, 10.0 s/step (median 10.04), 1005 s of denoising, peak VRAM 19.9 GiB.** Section 8. |
 | Same, fused kernels but the Triton MoE kernel | 25.7 min end to end, 11.9 s/step, 1190 s of denoising. |
 | Same, decoder fix only (no fused kernels) | 28.3 min end to end, 13.5 s/step, 1349 s of denoising. |
@@ -453,9 +453,10 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
 - **What 9.5 s/step would take.** The target was not reached: 10.0 s. No single exact item
   worth half a second is left in the measurements. The MoE kernel still spends about a
   third of its time outside the tensor cores, and 9 % of its tile rows are padding.
-  SageAttention FP8 measured 1.4 s per step in the earlier configuration and would cross
-  the line, but it is an approximation well above 1e-3 at the layer level, and it has not
-  been run together with the CUDA MoE kernel.
+  SageAttention FP8 crosses the line (8.6 s/step over 3 steps together with the kernels
+  above), but it is an approximation: 4.5e-3 on a dense layer, above the 1e-3 criterion,
+  and its 3-step latent is 0.109 from the reference where two exact runs are 0.104 apart.
+  It stays off by default.
 - **Where host RAM and expert representation stand.** Neither VRAM nor PCIe limits speed at
   640×384. Keeping frequently used experts decoded on the GPU could save at most the
   remaining decode time (0.67 s per step, 5 %). Moving more to host RAM would matter for
