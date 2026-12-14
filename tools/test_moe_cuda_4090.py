@@ -85,6 +85,14 @@ def main() -> None:
         finally:
             stream_fwd._scatter_back = saved
         det_ref = run("chunk", True)
+        # Order-free reference for the aggregation: the per-pair outputs summed in fp32.
+        S, H, Dh = x.shape
+        eph = (off.numel() - 1) // H
+        head_of_pair = torch.repeat_interleave(torch.arange(off.numel() - 1, device=DEV) // eph, off.diff())
+        exact = torch.zeros(S * H, Dh, device=DEV, dtype=torch.float32)
+        exact.index_add_(0, gid.long() * H + head_of_pair, pairs_ref.view(-1, Dh).float())
+        exact = exact.view(S, H, Dh)
+        del head_of_pair
         res = {
             "layer": layer,
             "tokens": int(x.shape[0]),
@@ -97,11 +105,12 @@ def main() -> None:
             "cuda_nvfp4_pairs_rel_err_vs_cuda": _rel(pairs_nv, pairs_new),
             "aggregated_cuda_vs_chunk_deterministic": _rel(run("cuda", False), det_ref),
             "aggregated_chunk_vs_chunk_deterministic": _rel(run("chunk", False), det_ref),
+            "aggregated_vs_fp32_sum": {b: _rel(run(b, False), exact) for b in ("chunk", "cuda", "cuda_nvfp4")},
             "chunk_ms": round(_time(lambda: run("chunk", False)), 2),
             "cuda_ms": round(_time(lambda: run("cuda", False)), 2),
             "cuda_nvfp4_ms": round(_time(lambda: run("cuda_nvfp4", False)), 2),
         }
-        del pairs_ref, pairs_new, pairs_nv, det_ref
+        del pairs_ref, pairs_new, pairs_nv, det_ref, exact
         print(json.dumps(res))
         results.append(res)
         failed |= not res["finite"] or res["pairs_rel_err"] > 1e-3 or not res["cuda_nvfp4_pairs_bit_identical_to_cuda"]

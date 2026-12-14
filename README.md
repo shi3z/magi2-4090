@@ -9,7 +9,7 @@ The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula a
 **Sample (generated on one RTX 4090):**
 [samples/rtx4090_fox_640x384_100steps.mp4](samples/rtx4090_fox_640x384_100steps.mp4) — 10 s, 640×384,
 125 frames, 100 denoising steps, with audio. Prompt: `prompts/fox_structured.json` (a red fox in a
-snowy pine forest at dawn). 23.7 minutes end to end.
+snowy pine forest at dawn). 22.6 minutes end to end.
 
 <video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_640x384_100steps.mp4" controls width="640">
   Your browser does not support embedded video. <a href="samples/rtx4090_fox_640x384_100steps.mp4">Download the sample.</a>
@@ -23,7 +23,7 @@ snowy pine forest at dawn). 23.7 minutes end to end.
 
 | Item | Status |
 |---|---|
-| **640×384, 10 s (125 frames), 100 steps, with audio** | **Works. 23.7 min end to end: 17.9 min of denoising (10.7 s per step), 5.3 min loading experts from disk. 20.4 GiB peak VRAM, 78 GiB peak host RAM.** Text embeddings were cached. The sample above is this run. The first full run of the port took 36.5 min (18.4 s per step). |
+| **640×384, 10 s (125 frames), 100 steps, with audio** | **Works. 22.6 min end to end: 16.7 min of denoising (10.0 s per step), 5.3 min loading experts from disk. 19.9 GiB peak VRAM, 78 GiB peak host RAM.** Text embeddings were cached. The sample above is this run. The first full run of the port took 36.5 min (18.4 s per step). |
 | 448×256, 4 s (49 frames), 100 steps, with audio | Works. 7.9 s per step, 15.4 GiB peak VRAM. 29 min including a cold CPU text encode (7.8 min). |
 | 640×384, 10 s, CFG as one batch | **Out of memory.** The launcher runs the two CFG branches sequentially. |
 | 896×512, refiner to 1080p | Not tried. |
@@ -85,10 +85,12 @@ Main environment variables (full list in `scripts/run_local_4090.sh` and the por
    about 217 GB in bf16. They are read into pinned host memory once, one contiguous block per layer.
 2. **Layer streaming.** A ring of two GPU buffers holds the layer being computed and the next one.
    Copies run on their own CUDA stream at 26.7 GB/s and are ordered against compute with events.
-3. **Decode to bf16 on the GPU, one head at a time.** A Triton kernel expands 256 experts into a
-   0.47 GiB scratch buffer, bit-exact against the repository's reference decoder. A hand-written
-   CUDA kernel (`inference/flash_mh_moe/cuda/`) then runs the MoE on it at about 145 TFLOP/s; the
-   stock Triton kernel reaches about 100 and is the fallback when nvcc is missing.
+3. **Decode inside the MoE kernel.** A hand-written CUDA kernel (`inference/flash_mh_moe/cuda/`)
+   reads the packed NVFP4 bytes and expands them to bf16 in shared memory, right where the
+   tensor cores consume them: 32 ms per MoE layer, against 55 ms for decoding into a scratch
+   buffer and running the stock Triton kernel, with bit-identical per-expert outputs. The Triton
+   path (decoder bit-exact against the repository's reference decoder) is the fallback when nvcc
+   is missing.
 4. **bf16 compute, not FP8.** The 4090 does have FP8 tensor-core GEMM (`torch._scaled_mm`:
    up to 387 TFLOP/s against 195 for bf16), but FP8 needs both operands in FP8. Quantizing
    activations to FP8 costs 3.8 % relative error on random data, far above the 1e-3 used as the
@@ -183,10 +185,11 @@ other by 0.104.
 
 - **Slow start.** The 57 GiB expert stack is read from disk on every run: 6 minutes on a SATA HDD.
   The first run of a prompt also spends several minutes in the CPU text encoder (cached afterwards).
-- **10.7 s per step at 640×384** (the 2× A100 port needs about 10 s; the first version of this port
-  18.4 s). Per step, roughly: attention 3.4 s, MoE GEMM 2.3 s, dense GEMM 2.0 s, decode 0.7 s, the
-  rest 2.0 s. SageAttention (`MAGI2_ATTN_SAGE=fp8`) would take another 1.4 s off but is an
-  approximation and is off by default.
+- **10.0 s per step at 640×384**, the same as the 2× A100 port (about 10 s); the first version of
+  this port needed 18.4 s. Attention is now the largest part (3.4 s per step), then dense GEMM
+  (2.0 s) and the MoE (about 2.3 s including decode). The target of 9.5 s was not reached with
+  exact kernels. SageAttention (`MAGI2_ATTN_SAGE=fp8`) took 1.4 s off in an earlier
+  configuration but is an approximation and is off by default.
 - **Runs do not reproduce bit for bit.** Two runs with the same seed differ by about 10 % in the
   latent after three steps: the MoE routers amplify rounding-level differences. See the correctness
   section of the technical notes.

@@ -14,9 +14,9 @@ The 2× A100 path is untouched. Everything here is behind `configs/local/1gpu_40
 | 448×256, 4 s (49 frames), 100 steps, audio | Works. 7.9 s/step, peak VRAM 15.4 GiB, 29 min end to end including a cold text encode. |
 | 640×384, 10 s (125 frames), 3 steps, after the decoder fix (section 6) | **13.4 s/step**, peak VRAM 20.4 GiB (sequential CFG, eager). 12.5 s/step with `MAGI2_COMPILE=1`. |
 | 640×384, 10 s, 3 steps: fused kernels (section 6) | 11.9 s/step, peak VRAM 20.4 GiB (sequential CFG, eager). |
-| Same, plus the CUDA MoE kernel (section 6) | **10.65 s/step**. The launcher default. |
+| Same, plus the CUDA MoE kernel reading NVFP4 and the top-k kernel (section 6) | **9.95 s/step**, peak VRAM 19.9 GiB. The launcher default. |
 | Fused kernels + SageAttention FP8 (approximate, off by default), Triton MoE kernel | 10.5 s/step; 100 steps in 23.3 min end to end. Not yet run together with the CUDA MoE kernel. |
-| **640×384, 10 s (125 frames), 100 steps, audio**, launcher defaults | **Works. 23.7 min end to end, 10.7 s/step (median 10.73), 1074 s of denoising, peak VRAM 20.4 GiB.** Section 8. |
+| **640×384, 10 s (125 frames), 100 steps, audio**, launcher defaults | **Works. 22.6 min end to end, 10.0 s/step (median 10.04), 1005 s of denoising, peak VRAM 19.9 GiB.** Section 8. |
 | Same, fused kernels but the Triton MoE kernel | 25.7 min end to end, 11.9 s/step, 1190 s of denoising. |
 | Same, decoder fix only (no fused kernels) | 28.3 min end to end, 13.5 s/step, 1349 s of denoising. |
 | Same, first version | 36.5 min end to end, 18.4 s/step, 1838 s of denoising. |
@@ -179,9 +179,9 @@ GPU kernel time per denoising step:
 | Everything else | ~4 s | ~3.6 s | ~2.0 s |
 | **Step, wall clock** | **18.3 s** | **13.4 s** | **11.9 s** |
 
-The CUDA MoE kernel (below) then takes the MoE GEMM from 3.5 s to about 2.3 s: 10.65 s per
-step. That configuration was not profiled with Nsight; the figure is 72 layer calls times
-the 17 ms measured in isolation, and it matches the step time.
+The CUDA MoE kernel and the top-k kernel (below) came after this profile and bring the step
+to 9.95–10.0 s. That configuration was not profiled with Nsight; from the isolated layer
+timings, MoE GEMM plus decode went from 4.2 s to about 2.3 s and top-k from 0.29 s to 0.03 s.
 
 "Everything else" after fusion, per step: mHC `hyper_connect` 0.32 s, top-k 0.29 s,
 mHC norm + projection 0.28 s, PyTorch elementwise 0.28 s, mHC `apply_hpre` 0.16 s, `cat`
@@ -289,14 +289,14 @@ both were wrong:
 What limits it is the kernel itself and the weight traffic it implies; see the next
 subsection.
 
-### A hand-written MoE kernel (`MAGI2_MOE_STREAM_BACKEND=cuda`, default in the launcher)
+### A hand-written MoE kernel (`MAGI2_MOE_STREAM_BACKEND=cuda_nvfp4`, default in the launcher)
 
-`inference/flash_mh_moe/cuda/mh_moe_chunk_fwd.cu`, about 250 lines of CUDA with inline
-`mma.sync` / `ldmatrix` / `cp.async`, compiled by nvcc on first use (a second, no PyTorch
-headers) and launched through ctypes on PyTorch's current stream.
+`inference/flash_mh_moe/cuda/mh_moe_chunk_fwd.cu`: CUDA with inline `mma.sync`, `ldmatrix`
+and `cp.async`, compiled by nvcc on first use (about a second, no PyTorch headers) and
+launched through ctypes on PyTorch's current stream.
 
 Why the Triton kernel stops at about 100 TFLOP/s: every 64-token tile reads the expert's
-whole 1.9 MB of weights, so the weights move at 1.6 TB/s through the L2 cache at that rate.
+whole 1.9 MB of weights, so at that rate the weights move through the L2 cache at 1.6 TB/s.
 FlashAttention-2 does twice as much arithmetic per byte it reads. The remedy is more rows
 per weight byte, which Triton could not give (a 128-row tile exceeds its shared memory and
 registers). The CUDA kernel:
@@ -305,47 +305,69 @@ registers). The CUDA kernel:
 - the 128×256 activation tile is gathered into shared memory once per tile, not re-read
   from global memory for each of 20–40 slices;
 - the hidden dimension is walked 16 units at a time; the W_gate / W_up rows of a slice are
-  staged with `cp.async` while the down-projection of the previous slice runs, and the
-  W_down columns while the gate / up products run, so one buffer of each suffices
-  (96.8 KB of the 99 KB available);
+  staged while the down-projection of the previous slice runs, and the W_down columns while
+  the gate / up products run, so one buffer of each suffices (96.8 KB of the 99 KB available);
 - gate and up accumulators become the A operand of the down-projection in registers (the
   accumulator layout of two 16×8 tiles is the operand layout of one 16×16), with no trip
   through memory;
 - the 16×256 fp32 output accumulator of a warp stays in registers for the whole tile
-  (223 registers per thread, no spills);
+  (223–237 registers per thread, no spills);
 - the bf16 scatter-add is a 32-bit compare-and-swap over two adjacent elements, with four
   reads in flight ahead of the swaps.
 
-Real routing, real weights, decode included (`tools/test_moe_cuda_4090.py`):
+Two variants share that structure:
 
-| Layer | Triton `chunk` | `cuda` | Per-(token, expert) outputs vs `chunk` | bf16 values differing |
+- `cuda` runs on the decoded bf16 scratch, staging slices with `cp.async`.
+- `cuda_nvfp4` reads NVFP4 itself. Packed words and block scales of the next slice are read
+  into registers before the MMA phase and decoded into shared memory after it, so the
+  memory latency hides behind the arithmetic. |E2M1| is {1, 1.5}·2^k and its product with
+  the block scale is exact, so a block of 16 weights needs two bf16 products and each weight
+  an exponent adjustment, two weights per 32-bit word. The separate decode pass and its
+  1.4 GiB of scratch disappear and the weight traffic drops to a quarter; in exchange each
+  tile decodes its expert again (about six tiles per expert).
+
+Real routing, real weights, whole layer including any decode (`tools/test_moe_cuda_4090.py`):
+
+| Layer | Triton `chunk` | `cuda` | `cuda_nvfp4` | Per-(token, expert) outputs |
 |---|---|---|---|---|
-| 2 | 54.7 ms | 38.0 ms | 2.1e-5 | 0.008 % |
-| 19 | 54.9 ms | 37.9 ms | 2.3e-5 | 0.011 % |
-| 37 | 55.6 ms | 38.3 ms | 3.3e-5 | 0.019 % |
+| 2 | 54.6 ms | 35.3 ms | 32.3 ms | all three bit-identical |
+| 19 | 54.9 ms | 35.3 ms | 32.3 ms | all three bit-identical |
+| 37 | 55.6 ms | 35.7 ms | 32.4 ms | all three bit-identical |
 
-The kernel alone takes about 29–31 ms (145 TFLOP/s on the routed pairs, with 9.1 % of
-tile rows being padding at 128 rows per tile). The aggregated layer output differs from the
-deterministic reference by 6.4e-4 to 8.5e-4, the Triton kernel's own atomic path by 5.3e-4
-to 6.3e-4: both are the order of the bf16 scatter-add.
+The outputs before aggregation are **bit-identical** to the Triton kernel's on all 2.26
+million routed pairs of each layer. After the bf16 scatter-add the three back ends are
+equally far (3.0–3.2e-3) from the same sum taken in fp32, which is the rounding of the
+aggregate itself; they differ from one another by 5–9e-4, the order of the additions.
 
-Where its time goes (variants with parts disabled, layer 19): gate / up products about
-11 ms, staging the weights 5.7 ms, output scatter 2.3 ms (4.6 ms before reading ahead),
-the rest in the down-projection, SwiGLU and two barriers per slice.
+Two things found on the way:
 
-**The same kernel reading NVFP4** (`cuda_nvfp4`). The staging step can decode instead of
-copy: packed words and block scales of the next slice are read into registers before the
-MMA phase and decoded into shared memory after it. Since |E2M1| is {1, 1.5}·2^k and the
-product with the block scale is exact, a block needs two bf16 products and each weight an
-exponent adjustment. The result is **bit-identical** to `cuda` on all three layers, the
-decode pass and the 1.4 GiB of scratch disappear, and the weight traffic drops to a
-quarter — but each tile decodes its expert again (about six tiles per expert), and the
-layer takes 40.2 ms against 38.0. It is kept as an option for configurations short of
-VRAM, not as the default.
+- SwiGLU was a fifth of the kernel's time with `expf` and an exact divide. With CUDA's
+  `__expf` / `__fdividef` it is 5 ms per layer faster — and that is what made the outputs
+  bit-identical to Triton, which uses the same fast exponential. With `expf` they differed
+  by 2e-5.
+- The first `cuda_nvfp4` was slower than `cuda` (40.2 vs 38.0 ms): decoding weight by weight
+  cost more than the decode pass it replaced. Decoding two weights per word made it the
+  fastest.
 
-In the pipeline (`cuda`): **11.9 → 10.65 s/step**, same 20.4 GiB peak; 3-step latent vs the eager
-reference 0.086 (two reference runs: 0.104). Without nvcc the runtime falls back to the
-Triton kernel and says so.
+Where the bf16 variant's time goes (variants with parts disabled, layer 19): gate / up
+products about 11 ms, down-projection 5 ms, staging the weights 5.7 ms, output scatter
+2.3 ms (4.6 ms before reading ahead), the rest in barriers and overhead. 9.1 % of the tile
+rows are padding at 128 rows per tile.
+
+In the pipeline: 11.9 → 10.65 s/step with `cuda` (before the SwiGLU change) and
+**10.2 s/step with `cuda_nvfp4`**, peak VRAM 19.9 GiB instead of 20.4; 3-step latents vs the
+eager reference 0.086 and 0.091 (two reference runs: 0.104). With the top-k kernel below:
+9.92–9.97 s/step over 3 steps (latent 0.090), median 10.04 over 100. Without nvcc the runtime falls
+back to the Triton kernel and says so.
+
+### Top-k of the router (`fused_ops.topk_rows`, part of `MAGI2_FUSED_OPS`)
+
+`torch.topk(scores, 6)` over 256 experts was 0.29 s per step (4 ms per layer). A kernel that
+keeps 16 rows in registers and takes the maximum six times does it in 0.45 ms. On the real
+router scores of layers 2, 19 and 37 (377,112 rows each) it selects the same experts with
+the same values in every row, and in the same order in all but one or two rows per layer
+(exactly equal scores; the lowest index goes first). On synthetic scores made of ties it
+still selects the same set as `torch.topk`. `tools/test_fused_4090.py --topk`.
 
 ### MoE layer in isolation (layer 19, real routing captured from a 640×384 run, Triton 3.5.0)
 
@@ -425,14 +447,15 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
   26.7 GB/s, 7.6 minutes per 100 steps. At 640×384 it is hidden behind compute. At 448×256
   it is not: 7.0 s/step sequential vs 3.9 s/step batched, with 4.6 / 2.3 s of copy
   (measured before the decoder fix).
-- **GPU compute.** The step is compute-bound: attention 3.4 s, MoE GEMM about 2.3 s, dense
-  GEMM 2.0 s, decode 0.67 s, everything else about 2.0 s (10.7 s). Attention runs at about
-  283 TFLOP/s, cuBLAS at 180–195 and the MoE kernel now at about 145.
-- **What 9.5 s/step would take.** Without approximations the identified items are small:
-  the two CFG branches of a layer could share one decode (about 0.35 s), top-k could be a
-  dedicated kernel (about 0.25 s), and the MoE kernel still spends a third of its time
-  outside the tensor cores. SageAttention FP8 gives 1.4 s and would cross the line on its
-  own, but it is an approximation well above 1e-3 at the layer level.
+- **GPU compute.** The step is compute-bound: attention 3.4 s, MoE about 2.3 s including
+  its decode, dense GEMM 2.0 s, everything else about 2.3 s (10.0 s). Attention runs at about
+  283 TFLOP/s, cuBLAS at 180–195 and the MoE kernel at about 165 on decoded weights.
+- **What 9.5 s/step would take.** The target was not reached: 10.0 s. No single exact item
+  worth half a second is left in the measurements. The MoE kernel still spends about a
+  third of its time outside the tensor cores, and 9 % of its tile rows are padding.
+  SageAttention FP8 measured 1.4 s per step in the earlier configuration and would cross
+  the line, but it is an approximation well above 1e-3 at the layer level, and it has not
+  been run together with the CUDA MoE kernel.
 - **Where host RAM and expert representation stand.** Neither VRAM nor PCIe limits speed at
   640×384. Keeping frequently used experts decoded on the GPU could save at most the
   remaining decode time (0.67 s per step, 5 %). Moving more to host RAM would matter for
@@ -447,30 +470,30 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
 ## 8. Full run: 640×384, 10 s, 125 frames, 100 steps
 
 `scripts/run_local_4090.sh --num-inference-steps 100` (prompt `prompts/fox_structured.json`),
-text embeddings already cached, eager mode, sequential CFG. Four runs of the same command
-at four stages of the port; the last is `samples/rtx4090_fox_640x384_100steps.mp4`
+text embeddings already cached, eager mode, sequential CFG. Five runs of the same command
+at five stages of the port; the last is `samples/rtx4090_fox_640x384_100steps.mp4`
 (125 frames, 44.1 kHz audio).
 
-| Quantity | First version | Decoder fix | + fused kernels | + CUDA MoE kernel (launcher defaults) |
-|---|---|---|---|---|
-| Wall clock, process start to exit | 36 min 28 s | 28 min 19 s | 25 min 40 s | **23 min 44 s** |
-| Denoising, 100 steps | 1838 s | 1349 s | 1190 s | **1074 s** |
-| Median step | 18.36 s | 13.47 s | 11.89 s | **10.73 s** |
-| Expert stack, disk → pinned RAM | 318 s | 318 s | about 320 s | about 320 s |
-| Peak VRAM allocated | 20.4 GiB | 20.4 GiB | 20.4 GiB | 20.4 GiB |
-| Peak host RSS | 78 GiB | 78 GiB | 78 GiB | 78 GiB |
+| Quantity | First version | Decoder fix | + fused kernels | + CUDA MoE kernel (bf16) | + NVFP4 kernel, top-k (launcher defaults) |
+|---|---|---|---|---|---|
+| Wall clock, process start to exit | 36 min 28 s | 28 min 19 s | 25 min 40 s | 23 min 44 s | **22 min 36 s** |
+| Denoising, 100 steps | 1838 s | 1349 s | 1190 s | 1074 s | **1005 s** |
+| Median step | 18.36 s | 13.47 s | 11.89 s | 10.73 s | **10.04 s** |
+| Expert stack, disk → pinned RAM | 318 s | 318 s | about 320 s | about 320 s | about 320 s |
+| Peak VRAM allocated | 20.4 GiB | 20.4 GiB | 20.4 GiB | 20.4 GiB | 19.9 GiB |
+| Peak host RSS | 78 GiB | 78 GiB | 78 GiB | 78 GiB | 78 GiB |
 
-Text encoding was a cache hit in all four (cold: 7.8 min on the CPU). The first version
+Text encoding was a cache hit in all five (cold: 7.8 min on the CPU). The first version
 moved 11.4 TiB over 7200 layer copies in 458 s on the copy stream (26.7 GB/s), with the
 compute stream waiting 0.06 s in total; that part is unchanged.
 
 The 2× A100 port needs about 10 s per step at the same size (19.6 min of denoising); one
-4090 now needs 17.9 min of denoising for the same job, after a slower start.
-All four clips show the prompted scene (fox, snowy pine forest, dawn, breath steam) and
-carry an audio track (mean −35.4 dB, peak −11.7 dB in the last); they were checked by eye
+4090 now needs 16.7 min of denoising for the same job, after a slower start.
+All five clips show the prompted scene (fox, snowy pine forest, dawn, breath steam) and
+carry an audio track (mean −35.6 dB, peak −11.3 dB in the last); they were checked by eye
 only, and the audio was not listened to. As section 5 explains, the runs are different
 samples of the same prompt, not reproductions of one another: the last two clips compare at
-PSNR 30.2 dB / SSIM 0.938, like any two exact runs.
+PSNR 29.9 dB / SSIM 0.942, like any two exact runs.
 
 ## 9. Not done
 
@@ -494,7 +517,7 @@ PSNR 30.2 dB / SSIM 0.938, like any two exact runs.
 | Flag | Default in the launcher | Meaning |
 |---|---|---|
 | `MAGI2_MOE_STREAM` | 1 | Stream experts from host RAM. |
-| `MAGI2_MOE_STREAM_BACKEND` | `cuda` | `cuda` (hand-written kernel on decoded bf16; falls back to `chunk` without nvcc), `cuda_nvfp4` (same kernel decoding NVFP4 itself: no scratch, 1.4 GiB less VRAM, 6 % slower), `chunk` (Triton), `fused` (Triton, slow). |
+| `MAGI2_MOE_STREAM_BACKEND` | `cuda_nvfp4` | `cuda_nvfp4` (hand-written kernel decoding NVFP4 itself; no scratch), `cuda` (same kernel on decoded bf16), `chunk` (Triton; also the fallback of the first two without nvcc), `fused` (Triton, slow). Code default `chunk`. |
 | `MAGI2_CUDA_KERNEL_CACHE` | `~/.cache/magi2/cuda_kernels` | Where the compiled kernel library is kept. |
 | `MAGI2_MOE_CHUNK_HEADS` | 1 | Heads decoded per chunk (0.47 GiB each). |
 | `MAGI2_STREAM_BUFFERS` | 2 | Layers in the GPU ring (1.58 GiB each). |

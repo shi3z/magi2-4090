@@ -71,10 +71,21 @@ static __device__ __forceinline__ uint32_t f2bf(float f) {
 static __device__ __forceinline__ float bf2f(uint32_t h) { return __uint_as_float(h << 16); }
 static __device__ __forceinline__ uint32_t pack2(float lo, float hi) { return f2bf(lo) | (f2bf(hi) << 16); }
 
+// swiglu7(gate, up) = min(gate, 7) * sigmoid(1.702 * min(gate, 7)) * (clamp(up, -7, 7) + 1)
+// SWIGLU_FAST (default) uses CUDA's fast exp and divide, each within a few fp32 ulp; the
+// result is rounded to bf16 (8 significant bits) right after.  It is a fifth of the kernel's
+// time with the exact libm versions.  Build with -DSWIGLU_FAST=0 for those.
+#ifndef SWIGLU_FAST
+#define SWIGLU_FAST 1
+#endif
 static __device__ __forceinline__ float swiglu7(float gate, float up) {
   const float g = fminf(gate, 7.0f);
   const float u = fmaxf(fminf(up, 7.0f), -7.0f);
+#if SWIGLU_FAST
+  const float sig = __fdividef(1.0f, 1.0f + __expf(-(1.702f * g)));
+#else
   const float sig = 1.0f / (1.0f + expf(-(1.702f * g)));
+#endif
   return (g * sig) * (u + 1.0f);
 }
 
@@ -265,15 +276,36 @@ static __device__ __forceinline__ uint32_t e2m1_bf16(uint32_t code, uint32_t b1,
   if (m == 0u || (base & 0x7FFFu) == 0u) v = base & 0x8000u;
   return v ^ ((code & 8u) << 12);
 }
+// One packed byte -> two bf16 (element 2i from the high nibble in the low half), both lanes of a
+// 32-bit word at once.  m1: |b1|, replicated in both halves; d: |b15| - |b1|; sgn: sign of b1 in
+// both halves.  Requires b1 to be a normal number (callers check).
+static __device__ __forceinline__ uint32_t e2m1_bf16x2(uint32_t byte, uint32_t m1x2, uint32_t d, uint32_t sgn) {
+  const uint32_t c = (byte >> 4) | ((byte & 15u) << 16);
+  const uint32_t m = c & 0x00070007u;
+  const uint32_t ge2 = ((m + 0x00060006u) >> 3) & 0x00010001u;  // 1 where the code is not 0 or 0.5
+  const uint32_t nz = ((m + 0x00070007u) >> 3) & 0x00010001u;   // 1 where the code is not 0
+  // {1, 1.5} * 2^k: start from b1 or b15, then add k = (m >> 1) - 1 to the exponent field
+  const uint32_t mag = m1x2 + (m & ge2) * d + ((m & 0x00060006u) << 6) - 0x00800080u;
+  return (mag & (nz * 0x7FFFu)) | (sgn ^ ((c & 0x00080008u) << 12));
+}
 // 4 packed bytes (8 weights of one scale block) -> 8 bf16 in shared memory
 static __device__ __forceinline__ void decode8(uint16_t *dst, uint32_t w, uint32_t scale_byte, float s2) {
   const float sc = e4m3_to_f32(scale_byte);
   const uint32_t b1 = f2bf(sc * s2), b15 = f2bf((1.5f * sc) * s2);
   uint4 o;
-  o.x = e2m1_bf16((w >> 4) & 15u, b1, b15) | (e2m1_bf16(w & 15u, b1, b15) << 16);
-  o.y = e2m1_bf16((w >> 12) & 15u, b1, b15) | (e2m1_bf16((w >> 8) & 15u, b1, b15) << 16);
-  o.z = e2m1_bf16((w >> 20) & 15u, b1, b15) | (e2m1_bf16((w >> 16) & 15u, b1, b15) << 16);
-  o.w = e2m1_bf16(w >> 28, b1, b15) | (e2m1_bf16((w >> 24) & 15u, b1, b15) << 16);
+  if ((b1 & 0x7F80u) != 0u) {  // normal: both halves of a word at once
+    const uint32_t m1 = b1 & 0x7FFFu, m1x2 = m1 * 0x00010001u, d = (b15 & 0x7FFFu) - m1;
+    const uint32_t sgn = (b1 & 0x8000u) * 0x00010001u;
+    o.x = e2m1_bf16x2(w & 255u, m1x2, d, sgn);
+    o.y = e2m1_bf16x2((w >> 8) & 255u, m1x2, d, sgn);
+    o.z = e2m1_bf16x2((w >> 16) & 255u, m1x2, d, sgn);
+    o.w = e2m1_bf16x2(w >> 24, m1x2, d, sgn);
+  } else {  // zero or subnormal block scale: element by element
+    o.x = e2m1_bf16((w >> 4) & 15u, b1, b15) | (e2m1_bf16(w & 15u, b1, b15) << 16);
+    o.y = e2m1_bf16((w >> 12) & 15u, b1, b15) | (e2m1_bf16((w >> 8) & 15u, b1, b15) << 16);
+    o.z = e2m1_bf16((w >> 20) & 15u, b1, b15) | (e2m1_bf16((w >> 16) & 15u, b1, b15) << 16);
+    o.w = e2m1_bf16(w >> 28, b1, b15) | (e2m1_bf16((w >> 24) & 15u, b1, b15) << 16);
+  }
   *reinterpret_cast<uint4 *>(dst) = o;
 }
 // block scale of (row, 16-column block) inside one expert's tiled scale array

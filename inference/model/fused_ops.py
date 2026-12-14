@@ -14,6 +14,8 @@ intermediates, bf16 results).
   permute_gate   out[perm] * sigmoid(g) -> bf16.  Replaces index_select, sigmoid, mul, cast.
   norm_project   RMSNorm over the flattened mHC streams followed by the fp32 projection
                  onto phi (12288 -> 24).  Replaces a 1.5 GB fp32 intermediate and an sgemm.
+  topk_rows      The router's top-6 of 256 expert scores, in registers, instead of
+                 torch.topk's radix select.  Same selection.
 
 Differences from the unfused path are limited to fp32 rounding (fused multiply-add,
 summation order); tools/test_fused_4090.py measures them.
@@ -28,7 +30,7 @@ import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
 
-__all__ = ["fused_ops_enabled", "norm_groups", "qk_norm_rope", "permute_gate", "norm_project"]
+__all__ = ["fused_ops_enabled", "norm_groups", "qk_norm_rope", "permute_gate", "norm_project", "topk_rows"]
 
 
 # Tokens per program for the attention kernels; (tokens, channels) per step for the mHC
@@ -328,4 +330,48 @@ def norm_project_supported(x, phi) -> bool:
         and x.shape[1] % _NP_BLOCK_C == 0
         and phi.dtype == torch.float32
         and phi.is_contiguous()
+    )
+
+
+# ───────────────────────────── MoE router: top-k of the expert scores ─────────────────────────────
+
+
+@triton.jit
+def _topk_rows_kernel(x_ptr, idx_ptr, R, E: tl.constexpr, K: tl.constexpr, BLOCK_R: tl.constexpr):
+    r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    mask = r < R
+    cols = tl.arange(0, E)
+    x = tl.load(x_ptr + r[:, None].to(tl.int64) * E + cols[None, :], mask=mask[:, None], other=0.0)
+    for j in tl.static_range(K):
+        best = tl.argmax(x, axis=1, tie_break_left=True)
+        tl.store(idx_ptr + r.to(tl.int64) * K + j, best.to(tl.int64), mask=mask)
+        x = tl.where(cols[None, :] == best[:, None], float("-inf"), x)
+
+
+@triton_op("magi2::fused_topk_rows", mutates_args={})
+def topk_rows(scores: torch.Tensor, k: int) -> torch.Tensor:
+    """Indices of the k largest entries along the last dimension, largest first.
+
+    Replaces ``torch.topk(scores, k, dim=-1)[1]`` for the router (256 experts, k = 6):
+    0.47 ms instead of 4-7 ms for 12 x 31,426 rows.  Among equal scores the lowest index
+    wins.  The selected *set* is the same as torch.topk's also when many scores tie
+    (tools/test_fused_4090.py --topk); the order inside a group of exactly equal scores
+    can differ, which the router does not depend on.
+    """
+    E = scores.shape[-1]
+    R = scores.numel() // E
+    idx = torch.empty(scores.shape[:-1] + (k,), dtype=torch.int64, device=scores.device)
+    wrap_triton(_topk_rows_kernel)[(triton.cdiv(R, 16),)](scores, idx, R, E=E, K=k, BLOCK_R=16, num_warps=4)
+    return idx
+
+
+def topk_rows_supported(scores: torch.Tensor, k: int) -> bool:
+    E = scores.shape[-1]
+    return (
+        scores.is_cuda
+        and scores.dtype == torch.float32
+        and scores.is_contiguous()
+        and 16 <= E <= 1024
+        and E == triton.next_power_of_2(E)
+        and 0 < k <= 16
     )

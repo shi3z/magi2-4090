@@ -11,10 +11,11 @@ Two interchangeable back ends compute exactly the layer the stock kernel compute
 
 ``cuda``   Same as ``chunk`` with a hand-written CUDA kernel in place of the Triton one:
            128-token tiles, activations and weight slices staged in shared memory
-           (inference/flash_mh_moe/cuda/mh_moe_chunk_fwd.cu).  About 145 TFLOP/s against
-           about 100.  Per-(token, expert) outputs agree with ``chunk`` to 2e-5.
+           (inference/flash_mh_moe/cuda/mh_moe_chunk_fwd.cu).  Per-(token, expert) outputs are
+           bit-identical to ``chunk``.
 ``cuda_nvfp4``  The same CUDA kernel decoding NVFP4 into its shared-memory staging buffers
-           itself: no decode pass and no bf16 scratch.  Bit-identical to ``cuda``.
+           itself: no decode pass and no bf16 scratch.  Bit-identical to ``cuda`` and, before
+           aggregation, to ``chunk``; the fastest of the four.
 ``fused``  One kernel reads the packed bytes and block scales directly, decodes them
            in registers and feeds the tensor cores; no bf16 weight tensor exists at
            all.  Each byte holds the weights for an even and an odd input element, so
@@ -588,7 +589,10 @@ def mh_moe_stream_fwd(
     elif backend == "cuda":
         _cuda_chunk_fwd(x, gather_ids, probs, expert_offsets, views, scratch, y, deterministic, on_last_launch)
     elif backend == "cuda_nvfp4":
-        _cuda_nvfp4_fwd(x, gather_ids, probs, expert_offsets, views, y, deterministic, on_last_launch)
+        if cuda_nvfp4_supported(views):
+            _cuda_nvfp4_fwd(x, gather_ids, probs, expert_offsets, views, y, deterministic, on_last_launch)
+        else:  # packed bytes not 4-byte aligned in this slot: decode to scratch instead
+            _cuda_chunk_fwd(x, gather_ids, probs, expert_offsets, views, scratch, y, deterministic, on_last_launch)
     else:
         raise ValueError(f"unknown MoE stream backend {backend!r}")
 

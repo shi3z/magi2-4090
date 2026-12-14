@@ -30,8 +30,57 @@ os.environ["MAGI2_MOE_STREAM"] = "0"
 from tools.test_layer_4090 import DEV, _load_dense, _load_prefix, _load_reference_experts, _rel  # noqa: E402
 
 
+def test_topk(capture_paths: list[str], ckpt: str) -> bool:
+    """fused_ops.topk_rows against torch.topk: on synthetic scores with many exact ties and on
+    the real router scores of captured MoE inputs (sigmoid(x . gate) + expert_bias)."""
+    from inference.model import fused_ops as fo
+
+    ok = True
+    torch.manual_seed(0)
+    H, S, E, K = 12, 31426, 256, 6
+    cases = [
+        ("synthetic, 8 distinct values", torch.randint(0, 8, (H, S, E), device=DEV).float() / 8),
+        ("synthetic, saturated sigmoid", torch.sigmoid(torch.randn(H, S, E, device=DEV) * 40)),
+    ]
+    for path in capture_paths:
+        cap = torch.load(path, map_location=DEV)
+        layer = int(cap["layer"])
+        dense = _load_prefix(ckpt, f"block.layers.{layer}.")
+        x = cap["x_heads"].float()
+        gate = dense["mlp.moe_mlp.gate"].to(DEV).view(x.shape[1], -1, x.shape[2]).float()
+        bias = dense["mlp.moe_mlp.router.expert_bias"].to(DEV).view(x.shape[1], 1, -1)
+        cases.append((f"real router scores, layer {layer}", torch.sigmoid(torch.einsum("shd,hed->hse", x, gate)) + bias))
+        del cap, x, gate
+    for name, scores in cases:
+        scores = scores.contiguous()
+        ref_v, ref_i = torch.topk(scores, K, dim=-1)
+        got = fo.topk_rows(scores, K)
+        res = {
+            "case": name,
+            "rows": scores.numel() // scores.shape[-1],
+            "same_set": bool((got.sort(-1).values == ref_i.sort(-1).values).all()),
+            "same_values_in_order": bool(torch.equal(scores.gather(-1, got), ref_v)),
+            "rows_with_same_index_order": float((got == ref_i).all(-1).float().mean()),
+        }
+        for label, fn in (("fused_ms", lambda: fo.topk_rows(scores, K)), ("torch_ms", lambda: torch.topk(scores, K, dim=-1))):
+            fn()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(10):
+                fn()
+            torch.cuda.synchronize()
+            res[label] = round((time.perf_counter() - t0) / 10 * 1e3, 2)
+        print(json.dumps(res))
+        ok &= res["same_set"] and res["same_values_in_order"]
+        del scores, ref_v, ref_i, got
+        torch.cuda.empty_cache()
+    print("PASSED" if ok else "FAILED")
+    return ok
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--topk", nargs="*", metavar="CAPTURE", help="test the top-k kernel (optionally on captured MoE inputs) and exit")
     ap.add_argument("--layer", type=int, default=0)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=384)
@@ -43,6 +92,9 @@ def main() -> None:
     cand_env = dict(kv.split("=", 1) for kv in args.env) or {"MAGI2_FUSED_OPS": "1"}
 
     from inference.common.magi2_config import load_config
+
+    if args.topk is not None:
+        sys.exit(0 if test_topk(args.topk, load_config(args.config).engine_config.load) else 1)
     from inference.model import magi2_preview as mp
     from inference.pipeline.preview_data_proxy import Magi2DataProxy
     from inference.pipeline.sampler import Magi2PreviewSampler

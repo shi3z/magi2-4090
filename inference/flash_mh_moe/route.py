@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Literal, TypeAlias
 
 import torch
@@ -103,7 +104,14 @@ def _compute_topk_probs_and_indices_torch_impl(
         scores_for_choice = topk_scores.masked_fill(~score_mask.bool(), 0.0)
         _, topk_indices = torch.topk(scores_for_choice, k=K, dim=-1, sorted=False)
     else:
-        _, topk_indices = torch.topk(topk_scores, K, dim=-1)  # [H, S, K]
+        topk_indices = None
+        if os.environ.get("MAGI2_FUSED_OPS", "0") == "1" and not torch.is_grad_enabled():
+            from inference.model import fused_ops
+
+            if fused_ops.topk_rows_supported(topk_scores, K):
+                topk_indices = fused_ops.topk_rows(topk_scores, K)  # same selection, one pass
+        if topk_indices is None:
+            _, topk_indices = torch.topk(topk_scores, K, dim=-1)  # [H, S, K]
 
     if use_score_matrix_for_topk_probs:
         # NOTE: this version is the original one that computes global_score_matrix first
