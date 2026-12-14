@@ -1,28 +1,22 @@
-# MAGI-2 Preview on 2× A100 80GB
-
-> **RTX 4090 port.** This repository also runs MAGI-2 Preview on **one RTX 4090 (24 GB)**:
-> MoE experts stay in NVFP4 in host RAM and are streamed to the GPU layer by layer.
-> 640×384, 10 s: 18.3 s per denoising step, 20.4 GiB peak VRAM. See
-> [docs/RTX4090_PORT.md](docs/RTX4090_PORT.md).
->
-> ```bash
-> scripts/setup_4090_env.sh          # venv with flash-attn, MagiAttention, MagiCompiler (no Docker)
-> scripts/run_local_4090.sh --prompt-file prompts/fox_structured.json --num-inference-steps 100
-> ```
-> Needs about 125 GB of host RAM and the NVFP4 checkpoint. The 2× A100 path below is unchanged.
+# MAGI-2 Preview on RTX 4090
 
 Running [MAGI-2 Preview](https://sand.ai/blog/magi-2-preview), a 114B-parameter audio-video diffusion
-model, on two NVIDIA A100 80GB PCIe cards. This repository contains the inference code, the
-changes that make it run on Ampere, a 2-GPU launcher, and one sample video produced on this setup.
+model, on **one NVIDIA RTX 4090 (24 GB)**. The MoE expert weights stay in 4-bit NVFP4 in host RAM and
+are streamed to the GPU one layer at a time; everything else is resident. No Docker, no multi-GPU.
 
-**Sample:** [samples/fox_640x384_100steps.mp4](samples/fox_640x384_100steps.mp4) — 10 s, 640×384,
-125 frames, 100 denoising steps, with audio. Prompt: a red fox on a snowy path.
+This is a port of [shi3z/magi2-A100x2](https://github.com/shi3z/magi2-A100x2). The 2× A100 path is
+still in the tree and unchanged; it is described [further down](#the-2-a100-path).
 
-<video src="https://github.com/shi3z/magi2-A100x2/raw/main/samples/fox_640x384_100steps.mp4" controls width="640">
-  Your browser does not support embedded video. <a href="samples/fox_640x384_100steps.mp4">Download the sample.</a>
+**Sample (generated on one RTX 4090):**
+[samples/rtx4090_fox_448x256_100steps.mp4](samples/rtx4090_fox_448x256_100steps.mp4) — 4 s, 448×256,
+49 frames, 100 denoising steps, with audio. Prompt: `prompts/fox_structured.json` (a red fox in a
+snowy pine forest at dawn).
+
+<video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_448x256_100steps.mp4" controls width="448">
+  Your browser does not support embedded video. <a href="samples/rtx4090_fox_448x256_100steps.mp4">Download the sample.</a>
 </video>
 
-![Frame at 5 s of the sample](docs/figures/fox_640x384_frame5s.png)
+![Frame at 2 s of the RTX 4090 sample](docs/figures/rtx4090_fox_448x256_frame2s.png)
 
 ---
 
@@ -30,12 +24,78 @@ changes that make it run on Ampere, a 2-GPU launcher, and one sample video produ
 
 | Item | Status |
 |---|---|
-| 640×384, 100 steps, 2× A100 80GB | Works. About 25 minutes end to end (19.6 min of denoising). |
-| 896×512 (upstream default preview size), 100 steps | **Out of memory** at denoising step 2 on an 80 GB card. Not fixed. |
-| Refiner to 1080p | Not run on this setup. |
-| Quality vs. upstream 8-GPU output | Not compared. We checked that the sample matches its prompt. |
+| 448×256, 4 s (49 frames), 100 steps, with audio | Works. 7.9 s per step, 15.4 GiB peak VRAM. |
+| 640×384, 10 s (125 frames), 3 steps | Works. **18.3 s per step, 20.4 GiB peak VRAM.** |
+| 640×384, 10 s, 100 steps, with audio | Run in progress when this was written; result to be added here. |
+| 640×384, 10 s, CFG as one batch | **Out of memory.** The launcher runs the two CFG branches sequentially. |
+| 896×512, refiner to 1080p | Not tried. |
+| Quality vs. the A100 or upstream output | Not compared numerically. The 448×256 sample matches its prompt. |
 
-Numbers come from one host and one run. They are not a benchmark.
+Numbers come from one host (Ryzen 9 5950X, 125 GB RAM, PCIe Gen4, SATA HDD) and single runs.
+They are not a benchmark. Design, memory budget, tests and measurements:
+[docs/RTX4090_PORT.md](docs/RTX4090_PORT.md).
+
+
+---
+
+## Requirements
+
+- One RTX 4090 (24 GB, sm_89). Other 24 GB cards were not tested.
+- **About 125 GB of host RAM.** 57 GiB of expert weights are pinned; the text encoder (52 GB) runs on
+  the CPU first and is released before they are loaded.
+- CUDA toolkit with `nvcc` (to build FlashAttention 2), `uv`, Python 3.12.
+- About 130 GB of disk for weights. A fast disk matters: the expert stack is read on every run
+  (6 minutes on our HDD).
+
+---
+
+## Quick start
+
+```bash
+# 1. Environment: venv with PyTorch, flash-attn (built from source), MagiAttention, MagiCompiler
+scripts/setup_4090_env.sh
+
+# 2. Check the hardware (PCIe link, pinned transfer rate, FP8 support)
+python tools/probe_4090.py
+
+# 3. Generate: 640x384, 10 s, 100 steps, with audio
+MAGI2_CKPT_ROOT_HOST=/path/to/ckpt \
+scripts/run_local_4090.sh --prompt-file prompts/fox_structured.json --num-inference-steps 100 \
+  --output output/fox
+```
+
+Smaller and faster: add `--width 448 --height 256 --seconds 4`.
+
+The flash-attn build is memory-hungry. With its default settings it used 107 GB of RAM on our host;
+`setup_4090_env.sh` restricts it to one architecture and a few jobs.
+
+Main environment variables (full list in `scripts/run_local_4090.sh` and the port document):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MAGI2_CFG_SEQUENTIAL` | `1` | Run the two CFG branches one after the other. `0` is faster but only fits at small sizes. |
+| `MAGI2_STREAM_BUFFERS` | `2` | Expert layers held on the GPU at once (1.58 GiB each). |
+| `MAGI2_STREAM_HOST` | `auto` | `pinned`, `staged` or `mmap` host storage for the experts. |
+| `MAGI2_TEXT_EMB_CACHE` | `../cache/text_emb` | Disk cache for text embeddings (the CPU encode takes minutes). |
+| `MAGI2_STEP_LOG` | unset | Write per-step time, peak VRAM and transfer statistics as JSON lines. |
+
+---
+
+## How it fits in 24 GB
+
+1. **Experts stay in NVFP4 on the host.** 36 MoE layers × 3072 experts are 57 GiB in NVFP4 and would be
+   about 217 GB in bf16. They are read into pinned host memory once, one contiguous block per layer.
+2. **Layer streaming.** A ring of two GPU buffers holds the layer being computed and the next one.
+   Copies run on their own CUDA stream at 26.7 GB/s and are ordered against compute with events.
+3. **Decode to bf16 on the GPU, one head at a time.** A Triton kernel expands 256 experts into a
+   0.47 GiB scratch buffer, and the existing tensor-core MoE kernel runs on it. The decoder is
+   bit-exact against the repository's reference decoder.
+4. **No FP8 compute.** The 4090 has no FP8 tensor-core path (PyTorch: `addmm_cuda not implemented
+   for Float8_e4m3fn`), so bf16 is used. This also avoids the FP8 re-quantization of the A100 path.
+5. **Sequential CFG**, a CPU text encoder that is released after use, and VAEs that visit the GPU
+   only for decoding.
+
+The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula are not changed.
 
 ---
 
@@ -43,32 +103,22 @@ Numbers come from one host and one run. They are not a benchmark.
 
 | Path | Contents |
 |---|---|
-| `inference/` | Model, sampler, pipeline, VAEs, text encoder, parallel primitives. Upstream code with our changes. |
-| `configs/` | Model configs; `configs/local/2gpu_preview.json` sets the 2-GPU layout (cp = ep = 2). |
-| `scripts/run_local_2gpu.sh` | Launcher for two GPUs inside the upstream Docker image. |
-| `scripts/` (others) | Upstream helper scripts: weight download and verification, batch evaluation, system checks. |
-| `prompts/` | Example and evaluation prompts (structured and plain). |
-| `tools/` | `nccl_probe.py` (multi-GPU transport check) and `check_nvfp4.py` (NVFP4 decode check). |
-| `samples/` | The sample video above. |
-| `docs/ALGORITHM.md` | How MAGI-2 works: architecture, MoE routing, sampler, decoders, parallelism. Figures included. |
-| `docs/RTX4090_PORT.md` | The single RTX 4090 path: design, memory, tests, measurements. |
-| `docs/A100_ADAPTATIONS.md` | What we changed to run on A100s, and why. Figures included. |
-| `docs/UPSTREAM_README.md` | The upstream project's README. |
-| `docs/ORIGINAL_FORK_README_2x_RTX_PRO_6000.md` | The README of the fork we started from (targets 2× RTX PRO 6000). |
+| `inference/` | Model, sampler, pipeline, VAEs, text encoder. Upstream code with the A100 and 4090 changes. |
+| `inference/infra/streaming/` | 4090: NVFP4 host store, GPU layer ring, NVFP4→bf16 decoder, profiler. |
+| `inference/flash_mh_moe/triton/mh_moe_stream_fwd.py` | 4090: MoE forward over streamed experts. |
+| `configs/local/1gpu_4090.json` | Single-GPU layout (cp = ep = 1). `2gpu_preview.json` is the A100 layout. |
+| `scripts/setup_4090_env.sh`, `scripts/run_local_4090.sh` | Environment build and launcher for the 4090. |
+| `scripts/run_local_2gpu.sh` | Launcher for 2× A100 inside the upstream Docker image. |
+| `tools/probe_4090.py`, `test_stream_4090.py`, `test_layer_4090.py`, `bench_moe_4090.py` | Hardware probe, correctness tests, MoE benchmark for the 4090. |
+| `tools/nccl_probe.py`, `tools/check_nvfp4.py` | Multi-GPU transport check and NVFP4 decode check (A100). |
+| `prompts/` | Example and evaluation prompts. |
+| `samples/` | `rtx4090_*`: clip generated on the 4090. `a100x2_*`: reference clip from the 2× A100 run. |
+| `docs/RTX4090_PORT.md` | The 4090 port: design, memory, tests, measurements, open problems. |
+| `docs/ALGORITHM.md` | How MAGI-2 works: architecture, MoE routing, sampler, decoders, parallelism. |
+| `docs/A100_ADAPTATIONS.md` | What was changed to run on 2× A100, and why. |
+| `docs/UPSTREAM_README.md`, `docs/ORIGINAL_FORK_README_2x_RTX_PRO_6000.md` | READMEs of the upstream project and of the fork this started from. |
 
-Model weights are **not** included. See [Getting the weights](#getting-the-weights).
-
----
-
-## Requirements
-
-- 2× NVIDIA A100 80GB (sm_80). Other 80 GB cards may work; we tested only A100 PCIe.
-- Docker with the NVIDIA container runtime.
-- About 130 GB of disk for weights (see below), plus room for outputs.
-- Host RAM sufficient for the Qwen3.5-27B text encoder, which runs on the CPU.
-
-The launcher uses the upstream image `sandai/magi-2-preview` (PyTorch 2.9, CUDA 13, FlashAttention 2,
-MagiAttention, MagiCompiler). Build from `Dockerfile` or pull the published image.
+Model weights are **not** included.
 
 ---
 
@@ -95,7 +145,10 @@ sources. Do not commit weights to this repository.
 
 ---
 
-## Quick start
+## The 2× A100 path
+
+Needs 2× A100 80GB and Docker with the NVIDIA runtime (upstream image `sandai/magi-2-preview`).
+About 10 s per step at 640×384; 896×512 runs out of memory.
 
 ```bash
 # Check that both GPUs and the image are ready
@@ -162,7 +215,7 @@ Details, measurements and the problems we did not solve are in
 
 ---
 
-## Known limitations
+## Known limitations of the A100 path
 
 - **896×512 does not fit** on an 80 GB card during denoising. Use `--preview-width 640 --preview-height 384`.
   Activation chunking would likely fix this; it is not implemented.
@@ -175,6 +228,7 @@ Details, measurements and the problems we did not solve are in
 
 ## Documentation
 
+- [docs/RTX4090_PORT.md](docs/RTX4090_PORT.md): the single RTX 4090 path.
 - [docs/ALGORITHM.md](docs/ALGORITHM.md): how MAGI-2 Preview works, with figures.
 - [docs/A100_ADAPTATIONS.md](docs/A100_ADAPTATIONS.md): how we ran it on two A100s, with figures.
 

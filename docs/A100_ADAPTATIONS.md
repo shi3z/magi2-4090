@@ -192,7 +192,7 @@ memory; a process holding 9 GB on one card was enough to make a smoke test run o
 | 896x512, 10 s, 125 frames, 100 steps | Out of memory at step 2 (rank 0) |
 | 896x512, 1 step (smoke test) | Completed, but the frames are not meaningful |
 
-Sample output: [samples/fox_640x384_100steps.mp4](../samples/fox_640x384_100steps.mp4) (prompt: a
+Sample output: [samples/a100x2_fox_640x384_100steps.mp4](../samples/a100x2_fox_640x384_100steps.mp4) (prompt: a
 red fox on a snowy path). The frame at 5 s is shown in `docs/figures/fox_640x384_frame5s.png`.
 
 ### 8.2 Denoising time
