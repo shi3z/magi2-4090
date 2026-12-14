@@ -4,7 +4,7 @@ Measures what the streaming design depends on, instead of assuming it:
 
   * GPU, free VRAM, compute capability, PCIe link (idle and under load)
   * host RAM, CUDA / PyTorch / Triton versions
-  * whether FP8 can be *computed* on this GPU (it is a storage dtype on sm_89)
+  * whether FP8 can be *computed* on this GPU (only through torch._scaled_mm / cuBLASLt)
   * disk sequential read bandwidth (optional, needs a file)
   * host-to-device bandwidth: pageable / pinned / pinned-async, by transfer size
   * host memcpy bandwidth (bounds any pageable -> pinned staging copy)
@@ -106,9 +106,19 @@ def fp8_compute_support() -> dict:
         out["triton_has_fp8_dtype"] = any(hasattr(tl, n) for n in ("float8e4nv", "float8_e4m3fn", "float8e4b8"))
     except ImportError:
         pass
-    # mma.sync on sm_89 has f16/bf16/tf32/f64 and integer variants; there is no FP8 MMA
-    # instruction below sm_100 (block-scaled FP8/NVFP4 GEMM is a Blackwell feature).
-    out["note"] = "FP8 GEMM is unavailable unless matmul_fp8 is True; FP8 is storage-only otherwise"
+    # torch.matmul rejects FP8 on every GPU.  The FP8 GEMM entry point is cuBLASLt through
+    # torch._scaled_mm, which works on sm_89 (measured 387 TFLOP/s on an RTX 4090).
+    try:
+        one = torch.tensor(1.0, device=a.device)
+        b = a.t().contiguous().to(torch.float8_e4m3fn).t()
+        torch._scaled_mm(q, b, scale_a=one, scale_b=one, out_dtype=torch.bfloat16)
+        out["scaled_mm_fp8"] = True
+    except Exception as exc:  # noqa: BLE001
+        out["scaled_mm_fp8"] = f"no: {type(exc).__name__}: {str(exc)[:80]}"
+    out["note"] = (
+        "FP8 GEMM exists iff scaled_mm_fp8 is True.  It needs both operands in FP8, so it is "
+        "an approximation of the bf16 path and is not used by the 4090 port."
+    )
     return out
 
 

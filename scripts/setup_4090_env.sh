@@ -73,6 +73,17 @@ uv pip install --no-build-isolation --no-deps "$DEPS/MagiAttention/extensions"
 uv pip install -r "$DEPS/MagiCompiler/requirements.txt"
 uv pip install --no-build-isolation --no-deps "$DEPS/MagiCompiler"
 
+# Optional: SageAttention for MAGI2_ATTN_SAGE=fp16|fp8 (approximate attention, off by default).
+# Built for sm_89 only, C++20 like flash-attn, few jobs to keep RAM in check.
+if [[ "${MAGI2_BUILD_SAGE:-0}" == 1 ]]; then
+  fetch https://github.com/thu-ml/SageAttention.git "$DEPS/SageAttention" "${SAGE_ATTENTION_REF:-eed55afe8c3213a2e32a7d6aec150fd79d6e49f5}"
+  sed -i 's/-std=c++17/-std=c++20/g' "$DEPS/SageAttention/setup.py"
+  ( cd "$DEPS/SageAttention" && rm -rf build dist \
+    && TORCH_CUDA_ARCH_LIST=8.9 EXT_PARALLEL=2 MAX_JOBS="${MAX_JOBS:-4}" NVCC_APPEND_FLAGS="--threads 1" \
+       python setup.py bdist_wheel \
+    && uv pip install --no-deps dist/sageattention-*.whl )
+fi
+
 python - <<'EOF'
 import torch, triton, flash_attn
 from magi_attn_extensions.fa2_interface_with_sink import fa2_varlen_func_with_sink  # noqa: F401

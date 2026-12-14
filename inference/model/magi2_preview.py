@@ -2208,7 +2208,13 @@ def _flash_attn_with_sink_impl(
         )
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
 
-    if _use_fa2_attention():
+    sage_mode = os.environ.get("MAGI2_ATTN_SAGE", "")
+    if sage_mode and sage_mode != "0" and psm.get_world_size("cp") == 1 and attn_softcap <= 0:
+        # Approximate (INT8 Q.K^T); off by default.  See inference/model/sage_attention.py.
+        from inference.model.sage_attention import sage_attn_with_sink
+
+        out = sage_attn_with_sink(q, k, v, cu_seqlens_q, attn_sinks, sage_mode)
+    elif _use_fa2_attention():
         # FA2 treats softcap <= 0 as disabled; config uses -1.0 for "off".
         fa2_softcap = attn_softcap if attn_softcap > 0 else 0.0
         if cu_seqlens_q is not None:
@@ -2420,6 +2426,7 @@ class Attention(nn.Module):
         self.k_norm = MultiModalityRMSNorm(
             config.head_dim, num_modality=config.num_modality, out_dtype=torch.float32
         )
+        self._fused_ops = env_is_true("MAGI2_FUSED_OPS")
 
     def forward(
         self,
@@ -2432,6 +2439,12 @@ class Attention(nn.Module):
         x = self.pre_norm(hidden_states, modality_dispatcher=modality_dispatcher)
         g = self.linear_g(x, modality_dispatcher=modality_dispatcher)
         qkv = self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
+        if self._fused_ops:
+            fused = self._forward_fused(
+                hidden_states.size(0), qkv, g, rope, varlen_handler, modality_dispatcher, cp_split_sizes
+            )
+            if fused is not None:
+                return fused
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=1)
 
         q = q.view(hidden_states.size(0), self.num_heads_q, self.head_dim).clone()
@@ -2462,6 +2475,43 @@ class Attention(nn.Module):
         out = modality_dispatcher._permute(out)
         out = out * torch.sigmoid(g)
         out = out.reshape(-1, self.q_size).to(torch.bfloat16)
+        return self.linear_proj(out, modality_dispatcher=modality_dispatcher)
+
+    def _forward_fused(self, seqlen, qkv, g, rope, varlen_handler, modality_dispatcher, cp_split_sizes):
+        """Same computation with the q/k preparation and the output gate fused (fused_ops.py).
+
+        Returns None when an assumption of the fused kernels does not hold; the caller then
+        takes the unfused path.
+        """
+        from inference.model import fused_ops as fo
+
+        inv = modality_dispatcher.inv_permute_mapping
+        if not (
+            self.num_heads_q == self.num_heads_kv
+            and self.q_norm.num_patterns == 1
+            and self.k_norm.num_patterns == 1
+            and fo.qk_norm_rope_supported(qkv, self.q_norm.weight, rope, self.head_dim, inv)
+            and g.dtype == torch.bfloat16
+            and g.dim() == 2
+        ):
+            return None
+        q_w, q_cu = fo.norm_groups(self.q_norm, modality_dispatcher, qkv)
+        k_w, k_cu = fo.norm_groups(self.k_norm, modality_dispatcher, qkv)
+        q = fo.qk_norm_rope(
+            qkv, seqlen, 0, self.num_heads_q, self.head_dim, q_w, q_cu, inv, rope,
+            self.q_norm.eps, self.q_norm.weight_bias,
+        )
+        k = fo.qk_norm_rope(
+            qkv, seqlen, self.q_size, self.num_heads_kv, self.head_dim, k_w, k_cu, inv, rope,
+            self.k_norm.eps, self.k_norm.weight_bias,
+        )
+        v = qkv[:, self.q_size + self.kv_size :].view(seqlen, self.num_heads_kv, self.head_dim)
+        v = modality_dispatcher._inv_permute(v)
+        out = flash_attn_with_sink(
+            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), varlen_handler, cp_split_sizes,
+            self.config.attn_softcap, self.sinks,
+        )
+        out = fo.permute_gate(out.contiguous(), g, modality_dispatcher.permute_mapping)
         return self.linear_proj(out, modality_dispatcher=modality_dispatcher)
 
 
@@ -3184,16 +3234,32 @@ class TransformerLayer(nn.Module):
         s = self._forward_mhc_post_mlp(s_, mlp_out, h_post_mlp_, h_res_mlp_)
         return s.reshape(s.shape[0], -1)
 
+    def _mhc_norm_and_h(
+        self, s_flat: torch.Tensor, phi: torch.Tensor, modality_dispatcher: ModalityDispatcher
+    ) -> MHCTensorTuple:
+        """RMSNorm over the flattened streams, then the projection onto ``phi``."""
+        n = self.mhc_handler.n
+        if env_is_true("MAGI2_FUSED_OPS") and self.mhc_norm.num_patterns == 1:
+            from inference.model import fused_ops as fo
+        else:
+            fo = None
+        if fo is not None and fo.norm_project_supported(s_flat, phi):
+            w, cu = fo.norm_groups(self.mhc_norm, modality_dispatcher, s_flat)
+            h_fused = fo.norm_project(s_flat, w, phi, cu, self.mhc_norm.eps, self.mhc_norm.weight_bias)
+            h_pre, h_post, h_res = torch.split(h_fused, [n, n, n * n], dim=-1)
+            return h_pre, h_post, h_res.view(-1, n, n)
+        return self.mhc_handler.apply_norm_and_compute_h_(
+            x=s_flat,
+            norm_fn=partial(self.mhc_norm, modality_dispatcher=modality_dispatcher),
+            phi_fused=phi,
+        )
+
     def _forward_mhc_pre_attn(
         self, s: torch.Tensor, modality_dispatcher: ModalityDispatcher
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         s_flat = self.mhc_handler.flatten_mstream(s)
-        h_pre_attn_, h_post_attn_, h_res_attn_ = (
-            self.mhc_handler.apply_norm_and_compute_h_(
-                x=s_flat,
-                norm_fn=partial(self.mhc_norm, modality_dispatcher=modality_dispatcher),
-                phi_fused=self.mhc_phi_fused_attn,
-            )
+        h_pre_attn_, h_post_attn_, h_res_attn_ = self._mhc_norm_and_h(
+            s_flat, self.mhc_phi_fused_attn, modality_dispatcher
         )
         attn_in = self.mhc_handler.compute_and_apply_hpre(
             x=s,
@@ -3220,12 +3286,8 @@ class TransformerLayer(nn.Module):
             res=s, out=attn_out, h_post=h_post_attn, h_res=h_res_attn
         )
         s_flat = self.mhc_handler.flatten_mstream(s_)
-        h_pre_mlp_, h_post_mlp_, h_res_mlp_ = (
-            self.mhc_handler.apply_norm_and_compute_h_(
-                x=s_flat,
-                norm_fn=partial(self.mhc_norm, modality_dispatcher=modality_dispatcher),
-                phi_fused=self.mhc_phi_fused_mlp,
-            )
+        h_pre_mlp_, h_post_mlp_, h_res_mlp_ = self._mhc_norm_and_h(
+            s_flat, self.mhc_phi_fused_mlp, modality_dispatcher
         )
         mlp_in = self.mhc_handler.compute_and_apply_hpre(
             x=s_,

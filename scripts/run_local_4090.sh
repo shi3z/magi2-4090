@@ -70,6 +70,11 @@ export MAGI2_MOE_CHUNK_HEADS="${MAGI2_MOE_CHUNK_HEADS:-1}"
 export MAGI2_STREAM_BUFFERS="${MAGI2_STREAM_BUFFERS:-2}"
 export MAGI2_STREAM_HOST="${MAGI2_STREAM_HOST:-auto}"
 export MAGI2_CFG_SEQUENTIAL="${MAGI2_CFG_SEQUENTIAL:-1}"
+export MAGI2_FUSED_OPS="${MAGI2_FUSED_OPS:-1}"
+# MoE tile shape (BLOCK_T, BLOCK_DH, BLOCK_DE, stages, warps).  4-6 % faster than the code default
+# 64,64,32,2,4 on layers 2 / 19 / 37; it only reorders fp32 partial sums (3e-4 on a layer's MoE
+# output).  The bit-exactness tests use the code default.
+export MAGI2_MOE_BLOCK_CONFIG="${MAGI2_MOE_BLOCK_CONFIG:-64,32,32,2,4}"
 export MAGI2_ATTN_BACKEND=fa2
 
 # Placement of everything else.
