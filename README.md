@@ -4,12 +4,15 @@ Running [MAGI-2 Preview](https://sand.ai/blog/magi-2-preview), a 114B-parameter 
 model, on **one NVIDIA RTX 4090 (24 GB)**. The MoE expert weights stay in 4-bit NVFP4 in host RAM and
 are streamed to the GPU one layer at a time; everything else is resident. No Docker, no multi-GPU.
 
-The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula are unchanged.
+The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula are unchanged. One
+approximation is on by default in the launcher: attention runs through SageAttention (INT8 Q·Kᵀ,
+FP8 P·V), which is 1.4 s per step faster and 4.5e-3 off on a dense layer. `MAGI2_ATTN_SAGE=0` gives
+exact FlashAttention-2 at 10.0 s per step.
 
 **Sample (generated on one RTX 4090):**
 [samples/rtx4090_fox_640x384_100steps.mp4](samples/rtx4090_fox_640x384_100steps.mp4) — 10 s, 640×384,
 125 frames, 100 denoising steps, with audio. Prompt: `prompts/fox_structured.json` (a red fox in a
-snowy pine forest at dawn). 22.6 minutes end to end.
+snowy pine forest at dawn). 20.3 minutes end to end, launcher defaults.
 
 <video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_640x384_100steps.mp4" controls width="640">
   Your browser does not support embedded video. <a href="samples/rtx4090_fox_640x384_100steps.mp4">Download the sample.</a>
@@ -23,7 +26,8 @@ snowy pine forest at dawn). 22.6 minutes end to end.
 
 | Item | Status |
 |---|---|
-| **640×384, 10 s (125 frames), 100 steps, with audio** | **Works. 22.6 min end to end: 16.7 min of denoising (10.0 s per step), 5.3 min loading experts from disk. 19.9 GiB peak VRAM, 78 GiB peak host RAM.** Text embeddings were cached. The sample above is this run. The first full run of the port took 36.5 min (18.4 s per step). |
+| **640×384, 10 s (125 frames), 100 steps, with audio** | **Works. 20.3 min end to end: 14.5 min of denoising (8.7 s per step), 5.3 min loading experts from disk. 19.9 GiB peak VRAM, 78 GiB peak host RAM.** Text embeddings were cached. The sample above is this run. The 2× A100 port needs about 10 s per step; the first full run of this port took 36.5 min (18.4 s per step). |
+| Same with exact attention (`MAGI2_ATTN_SAGE=0`) | Works. 22.6 min end to end, 10.0 s per step. Same scene; PSNR 34.0 dB / SSIM 0.967 against the default run. |
 | 448×256, 4 s (49 frames), 100 steps, with audio | Works. 7.9 s per step, 15.4 GiB peak VRAM. 29 min including a cold CPU text encode (7.8 min). |
 | 640×384, 10 s, CFG as one batch | **Out of memory.** The launcher runs the two CFG branches sequentially. |
 | 896×512, refiner to 1080p | Not tried. |
@@ -110,7 +114,7 @@ The model, weights, MoE routing, attention sinks, mHC, sampler and CFG formula a
 | `inference/infra/streaming/` | 4090: NVFP4 host store, GPU layer ring, NVFP4→bf16 decoder, profiler. |
 | `inference/flash_mh_moe/triton/mh_moe_stream_fwd.py` | 4090: MoE forward over streamed experts. |
 | `inference/flash_mh_moe/cuda/` | 4090: hand-written CUDA MoE kernel (bf16 and NVFP4-reading variants), built by nvcc on first use. |
-| `inference/model/fused_ops.py`, `inference/model/sage_attention.py` | 4090: fused q/k, gate and mHC kernels (on by default in the launcher); SageAttention behind the sink (off by default). |
+| `inference/model/fused_ops.py`, `inference/model/sage_attention.py` | 4090: fused q/k, gate and mHC kernels (on by default in the launcher); SageAttention in front of the sink correction (on by default in the launcher). |
 | `configs/local/1gpu_4090.json` | Single-GPU layout (cp = ep = 1). `2gpu_preview.json` is the A100 layout. |
 | `scripts/setup_4090_env.sh`, `scripts/run_local_4090.sh` | Environment build and launcher for the 4090. |
 | `scripts/run_local_2gpu.sh` | Launcher for 2× A100 inside the upstream Docker image. |
@@ -185,12 +189,12 @@ other by 0.104.
 
 - **Slow start.** The 57 GiB expert stack is read from disk on every run: 6 minutes on a SATA HDD.
   The first run of a prompt also spends several minutes in the CPU text encoder (cached afterwards).
-- **10.0 s per step at 640×384**, the same as the 2× A100 port (about 10 s); the first version of
-  this port needed 18.4 s. Attention is now the largest part (3.4 s per step), then dense GEMM
-  (2.0 s) and the MoE (about 2.3 s including decode). The target of 9.5 s was not reached with
-  exact kernels. SageAttention (`MAGI2_ATTN_SAGE=fp8`) brings the step to 8.7 s (100 steps:
-  20.3 min end to end, same scene as the default run) but is an approximation (4.5e-3 on a
-  dense layer) and is off by default.
+- **8.7 s per step at 640×384** with the launcher defaults (the 2× A100 port needs about 10 s; the
+  first version of this port 18.4 s). 1.4 s of that comes from SageAttention, which is an
+  approximation: 4.5e-3 on a dense layer, above the 1e-3 used for everything else. In the one
+  100-step comparison made, its clip is closer to the exact one (PSNR 34.0 dB) than two exact
+  runs are to each other (29.9 dB); that is one prompt and one seed. With exact attention
+  (`MAGI2_ATTN_SAGE=0`) the step takes 10.0 s: attention 3.4 s, MoE 2.3 s, dense GEMM 2.0 s.
 - **Runs do not reproduce bit for bit.** Two runs with the same seed differ by about 10 % in the
   latent after three steps: the MoE routers amplify rounding-level differences. See the correctness
   section of the technical notes.

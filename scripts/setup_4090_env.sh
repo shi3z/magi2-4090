@@ -73,9 +73,10 @@ uv pip install --no-build-isolation --no-deps "$DEPS/MagiAttention/extensions"
 uv pip install -r "$DEPS/MagiCompiler/requirements.txt"
 uv pip install --no-build-isolation --no-deps "$DEPS/MagiCompiler"
 
-# Optional: SageAttention for MAGI2_ATTN_SAGE=fp16|fp8 (approximate attention, off by default).
+# SageAttention for MAGI2_ATTN_SAGE=fp8|fp16 (approximate attention, the launcher default).
+# MAGI2_BUILD_SAGE=0 skips it; the launcher then uses exact FlashAttention-2.
 # Built for sm_89 only, C++20 like flash-attn, few jobs to keep RAM in check.
-if [[ "${MAGI2_BUILD_SAGE:-0}" == 1 ]]; then
+if [[ "${MAGI2_BUILD_SAGE:-1}" == 1 ]]; then
   fetch https://github.com/thu-ml/SageAttention.git "$DEPS/SageAttention" "${SAGE_ATTENTION_REF:-eed55afe8c3213a2e32a7d6aec150fd79d6e49f5}"
   sed -i 's/-std=c++17/-std=c++20/g' "$DEPS/SageAttention/setup.py"
   ( cd "$DEPS/SageAttention" && rm -rf build dist \

@@ -18,7 +18,9 @@
 #   MAGI2_VENV                 virtualenv built by scripts/setup_4090_env.sh
 #   MAGI2_CKPT_ROOT_HOST       checkpoint root (default ../ckpt); preview/ must be the NVFP4 release
 #   MAGI2_CFG_SEQUENTIAL=0|1   run cond / uncond one after the other (half the activations)
-#   MAGI2_MOE_STREAM_BACKEND   chunk (default) | fused
+#   MAGI2_MOE_STREAM_BACKEND   cuda_nvfp4 (default) | cuda | chunk | fused
+#   MAGI2_ATTN_SAGE            fp8 (default) | fp16 | 0.  SageAttention: INT8 Q.K^T, approximate, 1.4 s per
+#                              step faster.  0 = exact FlashAttention-2 (also used when the package is missing).
 #   MAGI2_MOE_CHUNK_HEADS      heads decoded per chunk, 0.5 GB of scratch each (default 1)
 #   MAGI2_STREAM_BUFFERS       GPU ring size in layers, 1.7 GB each (default 2)
 #   MAGI2_STREAM_HOST          auto | pinned | staged | mmap
@@ -76,6 +78,13 @@ export MAGI2_FUSED_OPS="${MAGI2_FUSED_OPS:-1}"
 # output).  The bit-exactness tests use the code default.
 export MAGI2_MOE_BLOCK_CONFIG="${MAGI2_MOE_BLOCK_CONFIG:-64,32,32,2,4}"
 export MAGI2_ATTN_BACKEND=fa2
+# SageAttention (INT8 Q.K^T, FP8 P.V) in front of the sink correction: 10.0 -> 8.7 s per step at
+# 640x384.  An approximation (4.5e-3 on a dense layer); MAGI2_ATTN_SAGE=0 gives exact attention.
+export MAGI2_ATTN_SAGE="${MAGI2_ATTN_SAGE:-fp8}"
+if [[ "$MAGI2_ATTN_SAGE" != 0 ]] && ! python -c "import sageattention" 2>/dev/null; then
+  echo "[run_local_4090] sageattention is not installed; using exact FlashAttention-2 (scripts/setup_4090_env.sh builds it)" >&2
+  export MAGI2_ATTN_SAGE=0
+fi
 
 # Placement of everything else.
 export MAGI2_PREVIEW_OFFLOAD_MODE=gpu
@@ -94,6 +103,6 @@ if [[ "${MAGI2_COMPILE:-0}" != 1 || "${MAGI2_PROFILE:-0}" == 1 ]]; then
   export MAGI_COMPILE_COMPILE_MODE=NONE
 fi
 
-echo "[run_local_4090] ${WIDTH}x${HEIGHT} -> $REPO/$OUTPUT  (backend=$MAGI2_MOE_STREAM_BACKEND, cfg_sequential=$MAGI2_CFG_SEQUENTIAL)" >&2
+echo "[run_local_4090] ${WIDTH}x${HEIGHT} -> $REPO/$OUTPUT  (backend=$MAGI2_MOE_STREAM_BACKEND, attn_sage=$MAGI2_ATTN_SAGE, cfg_sequential=$MAGI2_CFG_SEQUENTIAL)" >&2
 exec python inference/pipeline/entry.py --config configs/local/1gpu_4090.json --resolution 540p \
   --preview-width "$WIDTH" --preview-height "$HEIGHT" --seconds 10 --output "$OUTPUT" "${ARGS[@]}"

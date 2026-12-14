@@ -14,9 +14,10 @@ The 2× A100 path is untouched. Everything here is behind `configs/local/1gpu_40
 | 448×256, 4 s (49 frames), 100 steps, audio | Works. 7.9 s/step, peak VRAM 15.4 GiB, 29 min end to end including a cold text encode. |
 | 640×384, 10 s (125 frames), 3 steps, after the decoder fix (section 6) | **13.4 s/step**, peak VRAM 20.4 GiB (sequential CFG, eager). 12.5 s/step with `MAGI2_COMPILE=1`. |
 | 640×384, 10 s, 3 steps: fused kernels (section 6) | 11.9 s/step, peak VRAM 20.4 GiB (sequential CFG, eager). |
-| Same, plus the CUDA MoE kernel reading NVFP4 and the top-k kernel (section 6) | **9.95 s/step**, peak VRAM 19.9 GiB. The launcher default. |
-| Launcher defaults + SageAttention FP8 (`MAGI2_ATTN_SAGE=fp8`; approximate, off by default) | **8.7 s/step (median 8.68) over 100 steps, 20.3 min end to end, 869 s of denoising**, peak VRAM 19.9 GiB. 3-step latent vs the eager reference 0.109 (two reference runs: 0.104). Section 8. |
-| **640×384, 10 s (125 frames), 100 steps, audio**, launcher defaults | **Works. 22.6 min end to end, 10.0 s/step (median 10.04), 1005 s of denoising, peak VRAM 19.9 GiB.** Section 8. |
+| Same, plus the CUDA MoE kernel reading NVFP4 and the top-k kernel (section 6) | 9.95 s/step, peak VRAM 19.9 GiB. Every kernel exact; `MAGI2_ATTN_SAGE=0`. |
+| Same, plus SageAttention FP8 (`MAGI2_ATTN_SAGE=fp8`, approximate). **The launcher default.** | 8.6 s/step over 3 steps; 3-step latent vs the eager reference 0.109 (two reference runs: 0.104). |
+| **640×384, 10 s (125 frames), 100 steps, audio**, launcher defaults | **Works. 20.3 min end to end, 8.7 s/step (median 8.68), 869 s of denoising, peak VRAM 19.9 GiB.** Section 8. |
+| Same with exact attention (`MAGI2_ATTN_SAGE=0`) | 22.6 min end to end, 10.0 s/step (median 10.04), 1005 s of denoising. |
 | Same, fused kernels but the Triton MoE kernel | 25.7 min end to end, 11.9 s/step, 1190 s of denoising. |
 | Same, decoder fix only (no fused kernels) | 28.3 min end to end, 13.5 s/step, 1349 s of denoising. |
 | Same, first version | 36.5 min end to end, 18.4 s/step, 1838 s of denoising. |
@@ -242,7 +243,8 @@ head that joins the softmax and contributes no value, so it is applied after the
 the returned log-sum-exp (`out *= exp(lse − logaddexp(lse, lse_sink))`).
 
 SageAttention (INT8 Q·Kᵀ) was built for sm_89 and wired in behind `MAGI2_ATTN_SAGE=fp16|fp8`
-(`inference/model/sage_attention.py`), off by default. It returns the log-sum-exp, so the
+(`inference/model/sage_attention.py`). It is off in the code and, at the user's decision after
+the 100-step comparison in section 8, on (`fp8`) in the 4090 launcher. It returns the log-sum-exp, so the
 same sink correction applies.
 
 | Kernel, 31,426 tokens | Time | vs FA2 on synthetic q/k/v | Dense layer 0, real weights |
@@ -266,12 +268,15 @@ fox and the same motion as the default run; details differ by a few pixels.
 | Decoder fix only (no fused kernels; another exact run) | 30.7 dB | 0.950 |
 | SageAttention FP8 + fused kernels | 29.0 dB | 0.926 |
 
-One pair each, so this is an indication, not a measurement of the distribution: Sage lands
-somewhat further from the default run than a second exact run does. The final latents of
-the Sage and default runs differ by 0.161 (cosine 0.987); there is no second exact latent
-at 100 steps to compare that with. **It stays off by default**: it is an approximation at
-the kernel level, and whether 1.4 s per step is worth it is a decision for whoever uses the
-output.
+One pair each, so this is an indication, not a measurement of the distribution. In this
+earlier pair (Triton MoE kernel) Sage landed somewhat further from the exact run than a
+second exact run did; in the later pair of section 8 (CUDA MoE kernel) it landed closer
+(34.0 dB / 0.967 against 29.9 dB / 0.942 for two exact runs). The final latents of the
+earlier Sage and exact runs differ by 0.161 (cosine 0.987); there is no second exact latent
+at 100 steps to compare that with. It is an approximation at the kernel level, and whether
+1.4 s per step is worth it is a decision for whoever uses the output. That decision was
+taken after the section 8 run: **the launcher now enables it (`fp8`)**, and
+`MAGI2_ATTN_SAGE=0` restores exact attention.
 
 ### MoE GEMM: what was tried
 
@@ -456,7 +461,7 @@ many small copies, and transfer is not the bottleneck. **Whole-layer transfer is
   SageAttention FP8 crosses the line (8.68 s/step over 100 steps together with the kernels
   above), but it is an approximation: 4.5e-3 on a dense layer, above the 1e-3 criterion,
   and its 3-step latent is 0.109 from the reference where two exact runs are 0.104 apart.
-  It stays off by default.
+  It is the launcher default; `MAGI2_ATTN_SAGE=0` gives the exact 10.0 s/step.
 - **Where host RAM and expert representation stand.** Neither VRAM nor PCIe limits speed at
   640×384. Keeping frequently used experts decoded on the GPU could save at most the
   remaining decode time (0.67 s per step, 5 %). Moving more to host RAM would matter for
@@ -475,7 +480,7 @@ text embeddings already cached, eager mode, sequential CFG. Five runs of the sam
 at five stages of the port; the last is `samples/rtx4090_fox_640x384_100steps.mp4`
 (125 frames, 44.1 kHz audio).
 
-| Quantity | First version | Decoder fix | + fused kernels | + CUDA MoE kernel (bf16) | + NVFP4 kernel, top-k (launcher defaults) |
+| Quantity | First version | Decoder fix | + fused kernels | + CUDA MoE kernel (bf16) | + NVFP4 kernel, top-k (exact attention) |
 |---|---|---|---|---|---|
 | Wall clock, process start to exit | 36 min 28 s | 28 min 19 s | 25 min 40 s | 23 min 44 s | **22 min 36 s** |
 | Denoising, 100 steps | 1838 s | 1349 s | 1190 s | 1074 s | **1005 s** |
@@ -496,13 +501,13 @@ only, and the audio was not listened to. As section 5 explains, the runs are dif
 samples of the same prompt, not reproductions of one another: the last two clips compare at
 PSNR 29.9 dB / SSIM 0.942, like any two exact runs.
 
-**The same run with SageAttention FP8** (`MAGI2_ATTN_SAGE=fp8` on top of the launcher
-defaults): 20 min 19 s end to end, 869 s of denoising, median 8.68 s/step, peak VRAM
-19.9 GiB. The clip shows the same scene and motion as the default run (three frames
-compared by eye); against the default run it measures PSNR 34.0 dB / SSIM 0.967, closer
+**The same run with SageAttention FP8** (`MAGI2_ATTN_SAGE=fp8`, now the launcher default;
+the table above is `MAGI2_ATTN_SAGE=0`): 20 min 19 s end to end, 869 s of denoising, median 8.68 s/step, peak VRAM
+19.9 GiB. The clip shows the same scene and motion as the exact run (three frames
+compared by eye); against the exact run it measures PSNR 34.0 dB / SSIM 0.967, closer
 than two exact runs are to each other (29.9 dB / 0.942). Audio is present at a similar
 level (mean −35.6 dB, peak −12.2 dB) and was not listened to. One prompt and one seed;
-the layer-level error of 4.5e-3 stands, so the flag stays off by default.
+the layer-level error of 4.5e-3 stands. The repository's sample is this clip.
 
 ## 9. Not done
 
@@ -535,7 +540,7 @@ the layer-level error of 4.5e-3 stands, so the flag stays off by default.
 | `MAGI2_MOE_BLOCK_CONFIG` | `64,32,32,2,4` | Tile shape of the Triton `chunk` kernel; code default `64,64,32,2,4`. |
 | `MAGI2_COMPILE` | 0 | magi_compile on the transformer block. Works; not worth its compile time (section 6). |
 | `MAGI2_FUSED_OPS` | 1 | Fused q/k norm + RoPE, output gate and mHC norm + projection kernels. Off in every other launcher. |
-| `MAGI2_ATTN_SAGE` | unset | `fp16` or `fp8`: SageAttention instead of FlashAttention-2. Approximate. Needs the `sageattention` package. |
+| `MAGI2_ATTN_SAGE` | `fp8` | `fp8` or `fp16`: SageAttention instead of FlashAttention-2 (approximate). `0`: exact. Code default unset (exact). Needs the `sageattention` package, which `setup_4090_env.sh` builds; without it the launcher falls back to exact attention and says so. |
 | `MAGI2_SAVE_LATENT_PATH` | unset | Directory for the final latent (for `tools/compare_latents_4090.py`). |
 | `MAGI2_TEXT_ENC_RELEASE` | 1 | Free the text encoder after encoding. |
 | `MAGI2_TEXT_EMB_CACHE` | `../cache/text_emb` | Disk cache for text embeddings. |
