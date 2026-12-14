@@ -459,6 +459,7 @@ class Magi2InferenceEngine:
         target_strs = [f"<Figure {int(i)}>" for i in figure_ids.reshape(-1).tolist()]
         print_rank_0(f"[magi2] image special tokens: {target_strs}")
         if self.text_embedding_broadcaster.is_src_rank:
+            _ensure_text_encoder()
             assert _text_encoder_cache is not None, "Text encoder not initialized"
             OffloadUtils.maybe_load(_text_encoder_cache, self._text_enc_mode, self.device)
             special_token = _text_encoder_cache.get_special_token(
@@ -550,6 +551,14 @@ class Magi2InferenceEngine:
         if self._text_enc_mode == OffloadMode.ROUNDTRIP:
             torch.cuda.empty_cache()
             self.model.to(self.device)
+
+        # Single-GPU streaming: free the text encoder, then bring the NVFP4 expert stack
+        # into host memory (both are no-ops unless their flags are set).
+        release_text_encoder()
+        from inference.infra.streaming.runtime import get_runtime as _get_stream_runtime
+
+        if _get_stream_runtime() is not None:
+            _get_stream_runtime().ensure_loaded()
 
         latent = torch.randn(
             1,
@@ -864,6 +873,11 @@ class Magi2InferenceEngine:
         return result
 
     def post_process(self, latent_video: torch.Tensor, latent_audio: Optional[torch.Tensor] = None):
+        from inference.infra.streaming.runtime import get_runtime as _get_stream_runtime
+
+        if _get_stream_runtime() is not None:
+            # Denoising is over: give the streaming ring and decode scratch back to the decoders.
+            _get_stream_runtime().release_gpu()
         torch.cuda.empty_cache()
         latent_save_dir = os.environ.get("MAGI2_SAVE_LATENT_PATH")
         # Every rank reaches this with the same filename, so without the leader
@@ -910,13 +924,87 @@ from inference.model.qwen35 import Qwen35TextEncoder
 _text_encoder_cache: Optional[Qwen35TextEncoder] = None
 
 
+# Single-GPU hosts (MAGI2_TEXT_ENC_RELEASE=1): the 56 GB CPU text encoder and the 61 GB
+# NVFP4 expert stack do not fit in RAM together, so the encoder is built on first use and
+# dropped once the clip's embeddings exist.  MAGI2_TEXT_EMB_CACHE=<dir> additionally keeps
+# the embeddings on disk, so a repeated prompt never loads the encoder at all.
+_text_encoder_lazy_args: Optional[dict] = None
+
+
+def _text_enc_release_mode() -> bool:
+    return os.environ.get("MAGI2_TEXT_ENC_RELEASE", "0") == "1"
+
+
+def _text_emb_cache_path(prompt: str) -> Optional[str]:
+    cache_dir = os.environ.get("MAGI2_TEXT_EMB_CACHE")
+    if not cache_dir or os.environ.get("MAGI2_FAKE_TEXT_ENCODER", "0") == "1":
+        return None
+    import hashlib
+
+    args = _text_encoder_lazy_args or {}
+    tag = f"{os.path.realpath(str(args.get('model_path', '')))}|skip={args.get('skip_layer', 2)}|{prompt}"
+    return os.path.join(cache_dir, hashlib.sha256(tag.encode("utf-8")).hexdigest() + ".pt")
+
+
+def _ensure_text_encoder() -> None:
+    """Build the lazily configured text encoder, making host RAM for it first."""
+    global _text_encoder_cache
+    if _text_encoder_cache is not None:
+        return
+    if _text_encoder_lazy_args is None:
+        raise AssertionError("Text encoder not initialized")
+    from inference.infra.streaming.runtime import get_runtime
+
+    runtime = get_runtime()
+    if runtime is not None and runtime.store.loaded:
+        print_rank_0("[magi2] unloading the expert stack from host RAM to load the text encoder")
+        runtime.unload()
+    t0 = time.time()
+    args = dict(_text_encoder_lazy_args)
+    mode = args.pop("text_enc_mode")
+    device = args.pop("device")
+    text_encoder = Qwen35TextEncoder(device=mode.resolve_device(device), **args)
+    OffloadUtils.setup(text_encoder, mode, device)
+    _text_encoder_cache = text_encoder
+    print_rank_0(f"[magi2] text encoder loaded in {time.time() - t0:.1f}s")
+
+
+def release_text_encoder() -> None:
+    """Free the text encoder (release mode only); it is rebuilt on the next cache miss."""
+    global _text_encoder_cache
+    if not _text_enc_release_mode() or _text_encoder_cache is None or _text_encoder_lazy_args is None:
+        return
+    import ctypes
+    import gc
+
+    _text_encoder_cache = None
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+    print_rank_0("[magi2] text encoder released")
+
+
 @torch.inference_mode()
 def get_text_encoder_embedding(prompt: str, weight_dtype: torch.dtype, mode: OffloadMode) -> torch.Tensor:
-    assert _text_encoder_cache is not None, "Text encoder not initialized"
     device = torch.cuda.current_device()
+    cache_path = _text_emb_cache_path(prompt)
+    if cache_path and os.path.exists(cache_path):
+        print_rank_0(f"[magi2] text embedding from cache: {os.path.basename(cache_path)}")
+        return torch.load(cache_path, map_location="cpu").to(weight_dtype).to(device)
+    _ensure_text_encoder()
+    assert _text_encoder_cache is not None, "Text encoder not initialized"
     OffloadUtils.maybe_load(_text_encoder_cache, mode, device)
+    t0 = time.time()
     embedding = _text_encoder_cache.encode(prompt)
+    print_rank_0(f"[magi2] text encode: {tuple(embedding.shape)} in {time.time() - t0:.1f}s")
     OffloadUtils.maybe_offload(_text_encoder_cache, mode)
+    if cache_path:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        tmp = f"{cache_path}.{os.getpid()}.tmp"
+        torch.save(embedding.detach().to("cpu"), tmp)
+        os.replace(tmp, cache_path)
     return embedding.to(weight_dtype).to(device)
 
 
@@ -936,6 +1024,18 @@ def initialize_text_encoder(
         # Smoke-test stand-in: random [1, L, 5120] features, no 56GB download.
         _text_encoder_cache = _FakeTextEncoder()
         OffloadUtils.setup(_text_encoder_cache, OffloadMode.GPU, device)
+        return
+
+    global _text_encoder_lazy_args
+    if _text_enc_release_mode():
+        _text_encoder_lazy_args = dict(
+            model_path=model_path,
+            device=device,
+            precision=weight_dtype,
+            skip_layer=skip_layer,
+            text_enc_mode=text_enc_mode,
+        )
+        print_rank_0("[magi2] text encoder: lazy (MAGI2_TEXT_ENC_RELEASE=1), built on first cache miss")
         return
 
     text_encoder = Qwen35TextEncoder(

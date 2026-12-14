@@ -1,5 +1,16 @@
 # MAGI-2 Preview on 2× A100 80GB
 
+> **RTX 4090 port.** This repository also runs MAGI-2 Preview on **one RTX 4090 (24 GB)**:
+> MoE experts stay in NVFP4 in host RAM and are streamed to the GPU layer by layer.
+> 640×384, 10 s: 18.3 s per denoising step, 20.4 GiB peak VRAM. See
+> [docs/RTX4090_PORT.md](docs/RTX4090_PORT.md).
+>
+> ```bash
+> scripts/setup_4090_env.sh          # venv with flash-attn, MagiAttention, MagiCompiler (no Docker)
+> scripts/run_local_4090.sh --prompt-file prompts/fox_structured.json --num-inference-steps 100
+> ```
+> Needs about 125 GB of host RAM and the NVFP4 checkpoint. The 2× A100 path below is unchanged.
+
 Running [MAGI-2 Preview](https://sand.ai/blog/magi-2-preview), a 114B-parameter audio-video diffusion
 model, on two NVIDIA A100 80GB PCIe cards. This repository contains the inference code, the
 changes that make it run on Ampere, a 2-GPU launcher, and one sample video produced on this setup.
@@ -40,6 +51,7 @@ Numbers come from one host and one run. They are not a benchmark.
 | `tools/` | `nccl_probe.py` (multi-GPU transport check) and `check_nvfp4.py` (NVFP4 decode check). |
 | `samples/` | The sample video above. |
 | `docs/ALGORITHM.md` | How MAGI-2 works: architecture, MoE routing, sampler, decoders, parallelism. Figures included. |
+| `docs/RTX4090_PORT.md` | The single RTX 4090 path: design, memory, tests, measurements. |
 | `docs/A100_ADAPTATIONS.md` | What we changed to run on A100s, and why. Figures included. |
 | `docs/UPSTREAM_README.md` | The upstream project's README. |
 | `docs/ORIGINAL_FORK_README_2x_RTX_PRO_6000.md` | The README of the fork we started from (targets 2× RTX PRO 6000). |

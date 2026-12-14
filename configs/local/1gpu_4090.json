@@ -1,0 +1,7 @@
+{
+  "extends": "../magi2_preview.json",
+  "engine_config": {
+    "cp_size": 1,
+    "ep_size": 1
+  }
+}

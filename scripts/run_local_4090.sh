@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Run MAGI-2 Preview on ONE RTX 4090 (24 GB, sm_89). No Docker, no torchrun, no NCCL.
+#
+# What is different from scripts/run_local_2gpu.sh (see docs/RTX4090_PORT.md):
+#   - cp = ep = 1 (configs/local/1gpu_4090.json): one process, no all-to-all.
+#   - MoE experts stay in NVFP4 in host RAM and are streamed to the GPU one layer at a
+#     time (MAGI2_MOE_STREAM=1); the FP8 resident storage of the 2-GPU path is off.
+#   - FlashAttention-2 with attention sinks (MAGI2_ATTN_BACKEND=fa2); FA3 is Hopper-only.
+#   - The Qwen3.5 text encoder runs on the CPU, is freed before the expert stack is
+#     loaded, and its embeddings are cached on disk.
+#   - VAEs wait on the CPU and visit the GPU only for the decode.
+#
+# Usage:
+#   scripts/run_local_4090.sh [--width 640] [--height 384] [--output DIR] [entry.py args...]
+#   scripts/run_local_4090.sh --prompt-file prompts/fox_structured.json --num-inference-steps 100
+#
+# Environment (all optional):
+#   MAGI2_VENV                 virtualenv built by scripts/setup_4090_env.sh
+#   MAGI2_CKPT_ROOT_HOST       checkpoint root (default ../ckpt); preview/ must be the NVFP4 release
+#   MAGI2_CFG_SEQUENTIAL=0|1   run cond / uncond one after the other (half the activations)
+#   MAGI2_MOE_STREAM_BACKEND   chunk (default) | fused
+#   MAGI2_MOE_CHUNK_HEADS      heads decoded per chunk, 0.5 GB of scratch each (default 1)
+#   MAGI2_STREAM_BUFFERS       GPU ring size in layers, 1.7 GB each (default 2)
+#   MAGI2_STREAM_HOST          auto | pinned | staged | mmap
+#   MAGI2_STEP_LOG=<file>      per-step JSON lines (time, peak VRAM, transfer statistics)
+#   MAGI2_PROFILE=1            per-module time / peak VRAM (forces eager mode; slower)
+#   MAGI2_COMPILE=0|1          magi_compile the transformer block (default 0: eager)
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CKPT="${MAGI2_CKPT_ROOT_HOST:-$(dirname "$REPO")/ckpt}"
+CACHE="${MAGI2_CACHE_HOST:-$(dirname "$REPO")/cache}"
+VENV="${MAGI2_VENV:-$(dirname "$REPO")/magi2_deps/venv}"
+
+WIDTH=640
+HEIGHT=384
+OUTPUT="output/runs/$(date +%Y%m%d_%H%M%S)"
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --width) WIDTH="$2"; shift 2 ;;
+    --height) HEIGHT="$2"; shift 2 ;;
+    --output) OUTPUT="$2"; shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+[[ " ${ARGS[*]-} " == *" --prompt"* || " ${ARGS[*]-} " == *" --samples"* ]] \
+  || ARGS+=(--prompt-file "$REPO/prompts/fox_structured.json")
+
+[[ -f "$CKPT/preview/nvfp4_manifest.json" ]] || {
+  echo "[run_local_4090] $CKPT/preview is not the NVFP4 checkpoint (nvfp4_manifest.json missing)." >&2
+  echo "  hf download colinb83/MAGI-2-preview-NVFP4 --include 'preview/*' --local-dir $CKPT" >&2
+  exit 1
+}
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+
+mkdir -p "$CACHE/magi_compiler/4090_${WIDTH}x${HEIGHT}" "$CACHE/magi_attention" "$CACHE/text_emb" "$REPO/$OUTPUT"
+cd "$REPO"
+
+export MAGI2_CKPT_ROOT="$CKPT"
+export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+
+# Single-GPU expert streaming.
+export MAGI2_MOE_STREAM=1
+export MAGI2_MOE_FP8=0
+export MAGI2_MOE_STREAM_BACKEND="${MAGI2_MOE_STREAM_BACKEND:-chunk}"
+export MAGI2_MOE_CHUNK_HEADS="${MAGI2_MOE_CHUNK_HEADS:-1}"
+export MAGI2_STREAM_BUFFERS="${MAGI2_STREAM_BUFFERS:-2}"
+export MAGI2_STREAM_HOST="${MAGI2_STREAM_HOST:-auto}"
+export MAGI2_CFG_SEQUENTIAL="${MAGI2_CFG_SEQUENTIAL:-1}"
+export MAGI2_ATTN_BACKEND=fa2
+
+# Placement of everything else.
+export MAGI2_PREVIEW_OFFLOAD_MODE=gpu
+export MAGI2_TEXT_ENC_OFFLOAD_MODE=cpu
+export MAGI2_TEXT_ENC_RELEASE="${MAGI2_TEXT_ENC_RELEASE:-1}"
+export MAGI2_TEXT_EMB_CACHE="${MAGI2_TEXT_EMB_CACHE:-$CACHE/text_emb}"
+export MAGI2_VAE_OFFLOAD_MODE="${MAGI2_VAE_OFFLOAD_MODE:-roundtrip}"
+export MAGI2_REFINER_OFFLOAD_MODE=roundtrip
+
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}"
+export MAGI_COMPILE_CACHE_ROOT_DIR="$CACHE/magi_compiler/4090_${WIDTH}x${HEIGHT}"
+export MAGI_ATTENTION_WORKSPACE_BASE="$CACHE/magi_attention"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$CACHE/triton}"
+if [[ "${MAGI2_COMPILE:-0}" != 1 || "${MAGI2_PROFILE:-0}" == 1 ]]; then
+  export MAGI_COMPILE_COMPILE_MODE=NONE
+fi
+
+echo "[run_local_4090] ${WIDTH}x${HEIGHT} -> $REPO/$OUTPUT  (backend=$MAGI2_MOE_STREAM_BACKEND, cfg_sequential=$MAGI2_CFG_SEQUENTIAL)" >&2
+exec python inference/pipeline/entry.py --config configs/local/1gpu_4090.json --resolution 540p \
+  --preview-width "$WIDTH" --preview-height "$HEIGHT" --seconds 10 --output "$OUTPUT" "${ARGS[@]}"

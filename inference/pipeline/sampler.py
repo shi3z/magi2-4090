@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+import os
 from typing import Optional
 
 import torch
@@ -38,6 +40,27 @@ def _pad_or_trim(tensor, target_size: int, dim: int, pad_value: float = 0.0):
     slicing[dim] = slice(0, target_size)
     return tensor[tuple(slicing)], current_size
 
+def _cfg_sequential() -> bool:
+    return os.environ.get("MAGI2_CFG_SEQUENTIAL", "0") == "1"
+
+
+def _slice_model_input(model_input: ModelInput, index: int, batch: int) -> ModelInput:
+    """Sample ``index`` of a batched ModelInput, keeping the batch axis (size 1)."""
+    fields = {}
+    for f in dataclasses.fields(model_input):
+        value = getattr(model_input, f.name)
+        if isinstance(value, torch.Tensor):
+            if value.ndim == 0 or value.shape[0] != batch:
+                raise ValueError(f"ModelInput.{f.name} has no batch axis of size {batch}: {tuple(value.shape)}")
+            value = value[index : index + 1]
+        elif isinstance(value, (list, tuple)):
+            if len(value) != batch:
+                raise ValueError(f"ModelInput.{f.name} has {len(value)} entries, expected {batch}")
+            value = type(value)(value[index : index + 1])
+        fields[f.name] = value
+    return ModelInput(**fields)
+
+
 class Magi2PreviewSampler:
     def __init__(
         self,
@@ -52,10 +75,36 @@ class Magi2PreviewSampler:
         self.dtype = dtype
 
     def forward(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
+        if _cfg_sequential():
+            return self._forward_sequential(model_input)
         model_input = self.data_proxy.process_input(model_input)
         self.model.to(self.device)
         model_output = self.model(*model_input)
         return self.data_proxy.process_output(model_output)
+
+    def _forward_sequential(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the conditional and unconditional samples one after the other.
+
+        MAGI2_CFG_SEQUENTIAL=1.  The two samples are independent variable-length
+        sequences (attention never crosses a sample boundary, everything else is per
+        token), so this computes the same two velocities as the batch-of-two forward
+        with half the activation memory.  The outputs are stacked back in the same
+        order -- index 0 conditional, index 1 unconditional -- so ``cfg_velocity`` and
+        the scheduler update below are untouched.
+        """
+        batch = model_input.x_t.shape[0]
+        self.model.to(self.device)
+        videos, audios = [], []
+        for i in range(batch):
+            single = _slice_model_input(model_input, i, batch)
+            packed_input = self.data_proxy.process_input(single)
+            model_output = self.model(*packed_input)
+            del packed_input
+            video, audio = self.data_proxy.process_output(model_output)
+            del model_output
+            videos.append(video)
+            audios.append(audio)
+        return torch.cat(videos, dim=0), torch.cat(audios, dim=0)
 
     def sample(
         self, sampler_input: SamplerInput,
@@ -74,7 +123,14 @@ class Magi2PreviewSampler:
             total=len(sampler_input.video_t_list),
             disable=psm.get_global_rank() != 0,
         )
+        step_logger = None
+        if os.environ.get("MAGI2_STEP_LOG") or os.environ.get("MAGI2_PROFILE", "0") == "1":
+            from inference.infra.streaming.profiler import StepLogger
+
+            step_logger = StepLogger(self.model, self.device)
         for t, video_cfg, audio_cfg in progress:
+            if step_logger is not None:
+                step_logger.begin()
             model_input = self.prepare_model_input(
                 latent=latent,
                 audio_latent=audio_latent,
@@ -101,7 +157,15 @@ class Magi2PreviewSampler:
                 t,
                 cfg_config=sampler_input.cfg_config,
             )
+            if step_logger is not None:
+                record = step_logger.end()
+                progress.set_postfix(
+                    s=record["wall_s"], peak_gib=record["vram_peak_gib"], refresh=False
+                )
 
+        if step_logger is not None and step_logger.modules is not None:
+            step_logger.modules.remove()
+        self.step_records = step_logger.records if step_logger is not None else []
         return latent, audio_latent
 
     def prepare_model_input(

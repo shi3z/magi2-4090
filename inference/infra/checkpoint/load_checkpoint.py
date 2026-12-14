@@ -38,7 +38,10 @@ def load_magi2_model(config: Magi2Config) -> torch.nn.Module:
 
     # MAGI2_MOE_FP8 implies building on the GPU and streaming weights in, since
     # each rank's bf16 host copy would not fit in system RAM.
-    build_on_gpu = env_is_true("MAGI2_MOE_FP8") or env_is_true("MAGI2_LOAD_TO_GPU")
+    # MAGI2_MOE_STREAM (single GPU): dense weights go straight to the GPU; the experts
+    # never do, they stay in NVFP4 on the host and are streamed per layer.
+    stream_experts = env_is_true("MAGI2_MOE_STREAM")
+    build_on_gpu = env_is_true("MAGI2_MOE_FP8") or env_is_true("MAGI2_LOAD_TO_GPU") or stream_experts
     if build_on_gpu:
         with torch.device(f"cuda:{torch.cuda.current_device()}"):
             model = Transformer(arch, ep_size=config.engine_config.ep_size)
@@ -68,6 +71,13 @@ def load_magi2_model(config: Magi2Config) -> torch.nn.Module:
     model.eval()
     gc.collect()
     torch.cuda.empty_cache()
+    if stream_experts:
+        from inference.infra.streaming.runtime import attach_moe_streaming
+
+        runtime = attach_moe_streaming(
+            model, config.engine_config.load, torch.device("cuda", torch.cuda.current_device())
+        )
+        print_rank_0(f"[magi2] MoE expert streaming attached: {runtime.describe()}")
     return model
 
 

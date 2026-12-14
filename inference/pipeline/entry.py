@@ -118,7 +118,22 @@ def _load_samples(path: str) -> list[dict]:
 
 def _init_distributed(config: Magi2Config):
     if not dist.is_initialized():
-        dist.init_process_group(backend=config.engine_config.distributed_backend)
+        backend = config.engine_config.distributed_backend
+        single = config.engine_config.cp_size == 1 and config.engine_config.ep_size == 1
+        if single and "RANK" not in os.environ and "WORLD_SIZE" not in os.environ:
+            # Single-GPU run started with plain `python` (no torchrun): make a one-process
+            # group so the rest of the pipeline is unchanged.  At world size 1 every
+            # scatter / gather / all-to-all in this code base returns its input, so no
+            # collective runs and NCCL is not needed.
+            import socket
+
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            os.environ.update(RANK="0", LOCAL_RANK="0", WORLD_SIZE="1",
+                              MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+            backend = "gloo"
+        dist.init_process_group(backend=backend)
     local_rank = int(os.environ.get("LOCAL_RANK", dist.get_rank()))
     torch.cuda.set_device(local_rank)
     initialize_model_parallel(

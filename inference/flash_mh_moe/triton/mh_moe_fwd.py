@@ -230,8 +230,10 @@ def _select_block_config() -> tuple[int, int, int, int, int]:
     override = os.environ.get("MAGI2_MOE_BLOCK_CONFIG")  # "T,DH,DE,STAGES,WARPS"
     if override:
         return tuple(int(v) for v in override.split(","))  # type: ignore[return-value]
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
     if major == 12:  # consumer/workstation Blackwell: ~99KB smem per block
+        return _SM120_BLOCK_CONFIG
+    if (major, minor) == (8, 9):  # Ada (RTX 4090): 99KB smem per block; the 128-token tile needs 120KB
         return _SM120_BLOCK_CONFIG
     if major >= 10:  # Blackwell
         return (128, 64, 32, 2, 8)

@@ -2586,35 +2586,46 @@ class CoreMultiHeadMoE(nn.Module):
                 self.local_flatten_num_experts, self.d_head, dtype=torch.float32
             )
         )
-        self.W_gate = nn.Parameter(
-            torch.empty(
-                self.local_flatten_num_experts,
-                self.d_head,
-                self.d_expert,
-                dtype=config.params_dtype,
+        # Single-GPU streaming (MAGI2_MOE_STREAM=1): the experts stay in NVFP4 on the host
+        # and are moved to the GPU one layer at a time, so no expert parameter exists here.
+        # See inference/infra/streaming/.
+        self.stream_experts = env_is_true("MAGI2_MOE_STREAM")
+        self._stream_layer_idx: Optional[int] = None
+        if self.stream_experts:
+            if self.ep_size != 1:
+                raise ValueError("MAGI2_MOE_STREAM=1 requires ep_size=1 (single-GPU expert streaming)")
+            for name in ("W_gate", "W_up", "W_down"):
+                self.register_parameter(name, None)
+        else:
+            self.W_gate = nn.Parameter(
+                torch.empty(
+                    self.local_flatten_num_experts,
+                    self.d_head,
+                    self.d_expert,
+                    dtype=config.params_dtype,
+                )
             )
-        )
-        self.W_up = nn.Parameter(
-            torch.empty(
-                self.local_flatten_num_experts,
-                self.d_head,
-                self.d_expert,
-                dtype=config.params_dtype,
+            self.W_up = nn.Parameter(
+                torch.empty(
+                    self.local_flatten_num_experts,
+                    self.d_head,
+                    self.d_expert,
+                    dtype=config.params_dtype,
+                )
             )
-        )
-        self.W_down = nn.Parameter(
-            torch.empty(
-                self.local_flatten_num_experts,
-                self.d_expert,
-                self.d_head,
-                dtype=config.params_dtype,
+            self.W_down = nn.Parameter(
+                torch.empty(
+                    self.local_flatten_num_experts,
+                    self.d_expert,
+                    self.d_head,
+                    dtype=config.params_dtype,
+                )
             )
-        )
         # Optional FP8 expert storage (MAGI2_MOE_FP8=1): weights live as
         # float8_e4m3fn with a per-(expert, output-channel) fp32 scale and are
         # dequantized one layer at a time right before the MoE kernel. Halves
         # the dominant expert footprint (~217GB bf16 across all layers).
-        self.fp8_experts = env_is_true("MAGI2_MOE_FP8")
+        self.fp8_experts = env_is_true("MAGI2_MOE_FP8") and not self.stream_experts
         self.compute_dtype = config.params_dtype
         if self.fp8_experts:
             for name in ("W_gate", "W_up", "W_down"):
@@ -2646,7 +2657,7 @@ class CoreMultiHeadMoE(nn.Module):
             torch.zeros(self.local_flatten_num_experts, dtype=torch.float32),
         )
 
-        if not self.has_real_moe_heads:
+        if not self.has_real_moe_heads and not self.stream_experts:
             with torch.no_grad():
                 self.gate.zero_()
                 self.W_gate.zero_()
@@ -2679,6 +2690,12 @@ class CoreMultiHeadMoE(nn.Module):
             topk_indices=topk_indices,
             num_experts=self.num_experts,
         )
+        if self.stream_experts:
+            from inference.infra.streaming import runtime as _stream_runtime
+
+            return _stream_runtime.forward(
+                self, x_heads, gather_ids, probs, expert_offsets
+            )
         return _mh_moe_fwd(
             x=x_heads,
             gather_ids=gather_ids,
@@ -2707,6 +2724,8 @@ class CoreMultiHeadMoE(nn.Module):
         ``restore_expert_storage_`` + a reload brings the bytes back.
         """
         freed = 0
+        if self.stream_experts:
+            return freed  # nothing resident; the streamer owns the GPU ring
         for name in self._EXPERT_PARAM_NAMES:
             storage = getattr(self, name).untyped_storage()
             freed += storage.nbytes()
@@ -2715,11 +2734,15 @@ class CoreMultiHeadMoE(nn.Module):
 
     @torch.no_grad()
     def restore_expert_storage_(self) -> None:
+        if self.stream_experts:
+            return
         for name in self._EXPERT_PARAM_NAMES:
             param = getattr(self, name)
             param.untyped_storage().resize_(param.numel() * param.element_size())
 
     def expert_storage_released(self) -> bool:
+        if self.stream_experts:
+            return False
         return self.W_gate.untyped_storage().nbytes() == 0
 
     @torch.no_grad()
@@ -2729,6 +2752,8 @@ class CoreMultiHeadMoE(nn.Module):
         ``value`` should already be on this module's device; quantization is
         done per (expert, output-channel), reducing over the input dim (dim 1).
         """
+        if self.stream_experts:
+            raise RuntimeError("expert weights are streamed (MAGI2_MOE_STREAM=1); nothing to load")
         param = getattr(self, name)
         if not self.fp8_experts:
             param.copy_(value)
@@ -3277,9 +3302,10 @@ def _initialize_magi2_skip_load_weights(module: nn.Module) -> None:
                 submodule.sinks.zero_()
             elif isinstance(submodule, CoreMultiHeadMoE):
                 nn.init.normal_(submodule.gate, mean=0.0, std=0.02)
-                submodule.W_gate.zero_()
-                submodule.W_up.zero_()
-                submodule.W_down.zero_()
+                if not submodule.stream_experts:
+                    submodule.W_gate.zero_()
+                    submodule.W_up.zero_()
+                    submodule.W_down.zero_()
                 submodule.router.expert_bias.zero_()
                 submodule.router.expert_bias_ema.zero_()
             elif isinstance(submodule, TransformerLayer):
