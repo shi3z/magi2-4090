@@ -658,16 +658,20 @@ contention to remove. With the step cache the free VRAM is in any case smaller
 
 ### What it adds up to
 
-| | Denoising | End to end, cold start | In a process that already holds the experts |
+| | Denoising | Cold start, end to end | Hot start (measured in a `--sweep` process) |
 |---|---|---|---|
-| default | 869 s | 20.3 min | about 15 min |
-| `MAGI2_STEP_CACHE=0.03` | 511 s | **15.5 min** (15 min 31 s; 524 s of denoising, 28.6 dB / 0.919) | about 9 min |
-| 50 steps + `MAGI2_STEP_CACHE=0.06` | 238 s | not run | about 4.5 min |
+| default | 869 s | 20.3 min | 907 s = 15.1 min (the run that also recorded cache distances) |
+| `MAGI2_STEP_CACHE=0.03` | 511–524 s | **15.5 min** (15 min 31 s; 524 s of denoising, 28.6 dB / 0.919) | 519 s and 506 s (second prompt) = 8.4–8.7 min |
+| `MAGI2_STEP_CACHE=0.045` | 380 s | not run | 384 s = 6.4 min |
+| 40 steps | 347 s | not run | 351 s = 5.8 min |
+| 50 steps + `MAGI2_STEP_CACHE=0.06` | 238 s | not run | 241 s = 4.0 min |
 
-The cold start is 5.3 min of reading 57 GiB from a SATA disk at 0.19 GB/s, which nothing
-here touches. The stated goal of 5–8 minutes in total is met only by the last row, in a
-process that stays alive between generations (`--sweep` / `--samples`), and that row is a
-different clip from the 100-step one.
+Hot start is the wall time of one variant inside a sweep (denoising, VAE decode, mp4), not the
+first one of the process; decode and write add 3–4 s to the denoising time. The cold start
+adds 5.3 min of reading 57 GiB from a SATA disk at 0.19 GB/s, which nothing here touches.
+The stated goal of 5–8 minutes in total is met hot by `0.045` (with visible drift from the
+reference) and by the reduced-step rows (a different clip from the 100-step one);
+`0.03`, the setting that stays close to the reference, is at 8.4–8.7 min hot.
 
 ### A second prompt
 

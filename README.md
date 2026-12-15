@@ -27,12 +27,20 @@ MAGI2_STEP_CACHE=0.03 scripts/run_local_4090.sh --output out --seconds 10 --num-
 [samples/rtx4090_fox_640x384_100steps_stepcache.mp4](samples/rtx4090_fox_640x384_100steps_stepcache.mp4)
 — 125 frames, prompt `prompts/fox_structured.json` (a red fox in a snowy pine forest at dawn).
 
-| Configuration (640×384, 10 s, 100 steps) | Denoising | End to end | Sample |
-|---|---|---|---|
-| **`MAGI2_STEP_CACHE=0.03`** (opt-in: 43 of 100 steps reuse the block's residual) | **524 s** | **15.5 min** | [clip](samples/rtx4090_fox_640x384_100steps_stepcache.mp4) |
-| Launcher defaults (SageAttention FP8), 8.7 s per step | 869 s | 20.3 min | [clip](samples/rtx4090_fox_640x384_100steps.mp4) |
-| Exact attention (`MAGI2_ATTN_SAGE=0`), 10.0 s per step | 1005 s | 22.6 min | |
-| First version of this port, 18.4 s per step | 1838 s | 36.5 min | |
+| Configuration (640×384, 10 s, 100 steps unless noted) | Denoising | Cold start, end to end | Hot start | Sample |
+|---|---|---|---|---|
+| **`MAGI2_STEP_CACHE=0.03`** (opt-in: 43–45 of 100 steps reuse the block's residual) | **524 s** | **15.5 min** | **8.4–8.7 min** (506 and 519 s) | [clip](samples/rtx4090_fox_640x384_100steps_stepcache.mp4) |
+| Launcher defaults (SageAttention FP8), 8.7 s per step | 869 s | 20.3 min | 15.1 min (907 s) | [clip](samples/rtx4090_fox_640x384_100steps.mp4) |
+| Exact attention (`MAGI2_ATTN_SAGE=0`), 10.0 s per step | 1005 s | 22.6 min | not measured | |
+| First version of this port, 18.4 s per step | 1838 s | 36.5 min | not measured | |
+| `MAGI2_STEP_CACHE=0.045` (59 steps reused; detail moves) | 380 s | not measured | 6.4 min (384 s) | |
+| 50 steps + `MAGI2_STEP_CACHE=0.06` (a different clip of the same scene) | 238 s | not measured | **4.0 min** (241 s) | |
+
+*Cold start* is a fresh process: it reads the 57 GiB expert stack from disk first (5.3 min on
+this SATA HDD). *Hot start* is a generation in a process that already holds the experts and the
+text embedding (`--samples`, or `--sweep variants.json`): denoising, decoding and writing the
+mp4, measured per generation inside such a process. The first generation of a process is always
+a cold one.
 
 The step cache is off by default because it changes what is computed: its clip is
 28.6 dB / SSIM 0.919 from the default one, where a plain rerun of the default is 31.6 dB / 0.954;
@@ -253,8 +261,8 @@ Audio: mean level, and correlation of the loudness envelope with the reference.
 The cold start (5.3 min reading 57 GiB from a SATA disk) is untouched by all of this. To
 generate several clips without paying it each time, run them in one process: `--samples`, or
 `--sweep variants.json` for variants of one prompt (each variant: `name`, optional `env`,
-`steps`, `seed`, `prompt_file`). Denoising plus decode is then about 9 min with
-`MAGI2_STEP_CACHE=0.03` (estimated from the denoising times). `tools/compare_sweep_4090.py
+`steps`, `seed`, `prompt_file`). A generation then takes 8.4–8.7 min with
+`MAGI2_STEP_CACHE=0.03` and 15.1 min without (measured; see the table at the top). `tools/compare_sweep_4090.py
 <dir> --ref <reference dir>` prints the table above. Details in section 11 of the
 [technical notes](docs/RTX4090_PORT.md).
 
