@@ -44,6 +44,28 @@ def _cfg_sequential() -> bool:
     return os.environ.get("MAGI2_CFG_SEQUENTIAL", "0") == "1"
 
 
+def _cfg_interval() -> tuple[float, float] | None:
+    """MAGI2_CFG_INTERVAL=lo,hi: guidance only on steps with lo <= step / num_steps < hi.
+
+    Outside the interval the unconditional forward is not run.  What stands in for it is set
+    by MAGI2_CFG_INTERVAL_MODE:
+      drop (default)   uncond := cond, i.e. guidance scale 1;
+      reuse            uncond ~= cond - (cond - uncond) of the last guided step, i.e. the
+                       guidance term is carried over.  Measured worse than drop (it keeps
+                       pushing: video PSNR 25.7 dB against 29.9 dB, audio 3.5 dB louder).
+    MAGI2_CFG_REFRESH=n (default 0) still runs the unconditional forward on every n-th step
+    outside the interval.  All of this changes the sampling algorithm.  Unset: every step is
+    guided, as upstream.
+    """
+    value = os.environ.get("MAGI2_CFG_INTERVAL", "")
+    if not value:
+        return None
+    lo, hi = (float(v) for v in value.split(","))
+    if not 0.0 <= lo < hi <= 1.0:
+        raise ValueError(f"MAGI2_CFG_INTERVAL={value!r}: expected 0 <= lo < hi <= 1")
+    return lo, hi
+
+
 def _slice_model_input(model_input: ModelInput, index: int, batch: int) -> ModelInput:
     """Sample ``index`` of a batched ModelInput, keeping the batch axis (size 1)."""
     fields = {}
@@ -74,15 +96,19 @@ class Magi2PreviewSampler:
         self.device = device
         self.dtype = dtype
 
-    def forward(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
-        if _cfg_sequential():
-            return self._forward_sequential(model_input)
+    def forward(
+        self, model_input: ModelInput, step: int = 0, guided: bool = True, cache=None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if _cfg_sequential() or not guided or cache is not None:
+            return self._forward_sequential(model_input, step, guided, cache)
         model_input = self.data_proxy.process_input(model_input)
         self.model.to(self.device)
         model_output = self.model(*model_input)
         return self.data_proxy.process_output(model_output)
 
-    def _forward_sequential(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
+    def _forward_sequential(
+        self, model_input: ModelInput, step: int = 0, guided: bool = True, cache=None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the conditional and unconditional samples one after the other.
 
         MAGI2_CFG_SEQUENTIAL=1.  The two samples are independent variable-length
@@ -96,6 +122,18 @@ class Magi2PreviewSampler:
         self.model.to(self.device)
         videos, audios = [], []
         for i in range(batch):
+            if i > 0 and not guided:
+                # MAGI2_CFG_INTERVAL: no unconditional forward on this step.
+                delta = getattr(self, "_cfg_delta", None)
+                if delta is not None and os.environ.get("MAGI2_CFG_INTERVAL_MODE", "drop") == "reuse":
+                    videos.append(videos[0] - delta[0])
+                    audios.append(audios[0] - delta[1])
+                else:  # the conditional velocity in its place makes cfg_velocity yield exactly it
+                    videos.append(videos[0])
+                    audios.append(audios[0])
+                continue
+            if cache is not None:
+                cache.set_step(step, i)
             single = _slice_model_input(model_input, i, batch)
             packed_input = self.data_proxy.process_input(single)
             model_output = self.model(*packed_input)
@@ -104,6 +142,8 @@ class Magi2PreviewSampler:
             del model_output
             videos.append(video)
             audios.append(audio)
+        if guided and batch == 2:
+            self._cfg_delta = (videos[0] - videos[1], audios[0] - audios[1])
         return torch.cat(videos, dim=0), torch.cat(audios, dim=0)
 
     def sample(
@@ -128,7 +168,23 @@ class Magi2PreviewSampler:
             from inference.infra.streaming.profiler import StepLogger
 
             step_logger = StepLogger(self.model, self.device)
-        for t, video_cfg, audio_cfg in progress:
+        from inference.model import step_cache as _step_cache
+
+        num_steps = len(sampler_input.video_t_list)
+        cfg_interval = _cfg_interval()
+        cfg_refresh = int(os.environ.get("MAGI2_CFG_REFRESH", "0"))
+        self._cfg_delta = None
+        cache = _step_cache.begin_run(num_steps)
+        if cfg_interval is not None or cache is not None:
+            print(f"[magi2 sampler] cfg_interval={cfg_interval} step_cache="
+                  f"{None if cache is None else {k: getattr(cache, k) for k in ('threshold', 'warmup', 'tail', 'max_skip', 'audio_weight', 'live_tail_layers')}}", flush=True)
+        forwards = 0
+        for step_index, (t, video_cfg, audio_cfg) in enumerate(progress):
+            guided = (
+                cfg_interval is None
+                or cfg_interval[0] <= step_index / num_steps < cfg_interval[1]
+                or (cfg_refresh > 0 and step_index % cfg_refresh == 0)
+            )
             if step_logger is not None:
                 step_logger.begin()
             model_input = self.prepare_model_input(
@@ -144,7 +200,19 @@ class Magi2PreviewSampler:
                 t=t,
                 cfg_config=sampler_input.cfg_config,
             )
-            model_pred = self.forward(model_input)
+            if step_index <= 1 and os.environ.get("MAGI2_SYNC_FIRST_STEP", "0") == "1":
+                import inference.model.magi2_preview as _model
+
+                _model.SYNC_EVERY_OP = step_index == 0
+            model_pred = self.forward(model_input, step_index, guided, cache)
+            for name, pred in zip(("video", "audio"), model_pred):
+                if pred.numel() and not bool(torch.isfinite(pred).all()):
+                    # Never write a clip from a non-finite prediction.
+                    raise FloatingPointError(f"non-finite {name} velocity at denoising step {step_index}")
+            extra = {"guided": guided}
+            if cache is not None:
+                extra.update(cache.info)
+            forwards += (2 if guided else 1) if not extra.get("cached") else 0
 
             latent, audio_latent, v_cfg_video, v_cfg_audio = self.step(
                 model_pred,
@@ -158,11 +226,17 @@ class Magi2PreviewSampler:
                 cfg_config=sampler_input.cfg_config,
             )
             if step_logger is not None:
-                record = step_logger.end()
+                for key, value in (("video", latent), ("audio", audio_latent)):
+                    extra[f"{key}_latent_rms"] = round(float(value.float().pow(2).mean().sqrt()), 4)
+                record = step_logger.end(extra)
                 progress.set_postfix(
                     s=record["wall_s"], peak_gib=record["vram_peak_gib"], refresh=False
                 )
 
+        if cfg_interval is not None or cache is not None:
+            print(f"[magi2 sampler] full block evaluations: {forwards} of {2 * num_steps}"
+                  + (f", cached steps: {cache.cached_steps}" if cache is not None else ""), flush=True)
+        _step_cache.end_run()
         if step_logger is not None and step_logger.modules is not None:
             step_logger.modules.remove()
         self.step_records = step_logger.records if step_logger is not None else []

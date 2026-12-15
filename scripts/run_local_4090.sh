@@ -27,6 +27,12 @@
 #   MAGI2_STEP_LOG=<file>      per-step JSON lines (time, peak VRAM, transfer statistics)
 #   MAGI2_PROFILE=1            per-module time / peak VRAM (forces eager mode; slower)
 #   MAGI2_COMPILE=0|1          magi_compile the transformer block (default 0: eager)
+#
+# Sampling shortcuts (off by default; they change the sampling algorithm, see docs section 11):
+#   MAGI2_STEP_CACHE=<thr>     reuse the block's residual on steps that changed little (0.03: 44 of 100
+#                              steps cached, 1.7x faster denoising); inference/model/step_cache.py
+#   MAGI2_CFG_INTERVAL=lo,hi   run the unconditional forward only on that fraction of the steps
+#   --sweep variants.json      several variants in one process (the expert stack is loaded once)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -94,7 +100,13 @@ export MAGI2_TEXT_EMB_CACHE="${MAGI2_TEXT_EMB_CACHE:-$CACHE/text_emb}"
 export MAGI2_VAE_OFFLOAD_MODE="${MAGI2_VAE_OFFLOAD_MODE:-roundtrip}"
 export MAGI2_REFINER_OFFLOAD_MODE=roundtrip
 
+# expandable_segments keeps fragmentation down (without it a 982 MiB request failed with 20.3 GiB
+# allocated), but with it the 7th generation of one process (--sweep, or --samples with several
+# prompts) came out non-finite in its first forward, three processes out of three.  Waiting for
+# the GPU after every part of a layer during the first step of each run avoids that
+# (MAGI2_SYNC_FIRST_STEP); the sampler raises on a non-finite velocity in any case.
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export MAGI2_SYNC_FIRST_STEP="${MAGI2_SYNC_FIRST_STEP:-1}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}"
 export MAGI_COMPILE_CACHE_ROOT_DIR="$CACHE/magi_compiler/4090_${WIDTH}x${HEIGHT}"
 export MAGI_ATTENTION_WORKSPACE_BASE="$CACHE/magi_attention"

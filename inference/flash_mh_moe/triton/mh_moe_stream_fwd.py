@@ -344,6 +344,25 @@ class MoEScratch:
         self._bufs.clear()
 
 
+_TILE_TABLES: dict = {}
+
+
+def _tile_table(num_heads: int, experts_per_head: int, device) -> torch.Tensor:
+    """Cumulative tile counts per head, read by the CUDA kernels through a raw pointer.
+
+    The kernels are launched asynchronously from ctypes, so nothing ties the lifetime of a
+    tensor to them: a table that went out of scope when the launching function returned
+    could be handed to someone else by the allocator before the kernels had read it.  This
+    buffer is never freed; the next call overwrites it on the same stream, i.e. after them.
+    """
+    key = (num_heads, experts_per_head, str(device))
+    table = _TILE_TABLES.get(key)
+    if table is None:
+        table = torch.zeros(num_heads, experts_per_head + 1, dtype=torch.int32, device=device)
+        _TILE_TABLES[key] = table
+    return table
+
+
 def _cuda_chunk_fwd(x, gather_ids, probs, expert_offsets, views, scratch, y, deterministic, on_last_launch) -> None:
     """``cuda`` back end: decode one head at a time like ``chunk``, then the hand-written kernel
     (inference/flash_mh_moe/cuda/mh_moe_chunk_fwd.cu) instead of the Triton one."""
@@ -364,7 +383,7 @@ def _cuda_chunk_fwd(x, gather_ids, probs, expert_offsets, views, scratch, y, det
     wu = scratch.get("W_up", (experts_per_head, d_expert, d_head), x.device)
     wd = scratch.get("W_down", (experts_per_head, d_head, d_expert), x.device)
     tile_counts = (expert_offsets.diff() + tile - 1) // tile
-    cu_all = torch.zeros(num_heads, experts_per_head + 1, dtype=torch.int32, device=x.device)
+    cu_all = _tile_table(num_heads, experts_per_head, x.device)
     cu_all[:, 1:] = torch.cumsum(tile_counts.view(num_heads, experts_per_head), dim=1, dtype=torch.int32)
     grid = (T // num_heads + tile - 1) // tile + experts_per_head  # upper bound; surplus blocks return at once
     stream = torch.cuda.current_stream(x.device).cuda_stream
@@ -420,7 +439,7 @@ def _cuda_nvfp4_fwd(x, gather_ids, probs, expert_offsets, views, y, deterministi
         check_tileable(out_dim, in_dim)
     tile = lib.mh_moe_chunk_fwd_tile()
     tile_counts = (expert_offsets.diff() + tile - 1) // tile
-    cu_all = torch.zeros(num_heads, experts_per_head + 1, dtype=torch.int32, device=x.device)
+    cu_all = _tile_table(num_heads, experts_per_head, x.device)
     cu_all[:, 1:] = torch.cumsum(tile_counts.view(num_heads, experts_per_head), dim=1, dtype=torch.int32)
     grid = (T // num_heads + tile - 1) // tile + experts_per_head
     stream = torch.cuda.current_stream(x.device).cuda_stream

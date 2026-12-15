@@ -541,8 +541,165 @@ the layer-level error of 4.5e-3 stands. The repository's sample is this clip.
 | `MAGI2_COMPILE` | 0 | magi_compile on the transformer block. Works; not worth its compile time (section 6). |
 | `MAGI2_FUSED_OPS` | 1 | Fused q/k norm + RoPE, output gate and mHC norm + projection kernels. Off in every other launcher. |
 | `MAGI2_ATTN_SAGE` | `fp8` | `fp8` or `fp16`: SageAttention instead of FlashAttention-2 (approximate). `0`: exact. Code default unset (exact). Needs the `sageattention` package, which `setup_4090_env.sh` builds; without it the launcher falls back to exact attention and says so. |
+| `MAGI2_STEP_CACHE` | unset | Threshold of the step cache (section 11); `0.03` caches 44 of 100 steps. Changes the sampler. |
+| `MAGI2_STEP_CACHE_WARMUP`, `_TAIL`, `_MAX_SKIP`, `_AUDIO_WEIGHT`, `_LIVE_TAIL` | 5, 3, 3, 1.0, 0 | Steps always evaluated at the start / end, longest cached run, weight of the audio distance, layers kept live on cached steps. |
+| `MAGI2_CFG_INTERVAL`, `MAGI2_CFG_INTERVAL_MODE`, `MAGI2_CFG_REFRESH` | unset, `drop`, 0 | Unconditional forward only on a fraction of the steps (section 11). Hurts the audio. |
+| `MAGI2_NAN_CHECK` | 0 | `1`: check every layer's output and the MoE output; `2`: every tensor of a layer. |
+| `MAGI2_SYNC_FIRST_STEP` | 1 | Wait for the GPU after every part of a layer during the first step of a run (section 11, workaround). |
 | `MAGI2_SAVE_LATENT_PATH` | unset | Directory for the final latent (for `tools/compare_latents_4090.py`). |
 | `MAGI2_TEXT_ENC_RELEASE` | 1 | Free the text encoder after encoding. |
 | `MAGI2_TEXT_EMB_CACHE` | `../cache/text_emb` | Disk cache for text embeddings. |
 | `MAGI2_STEP_LOG` | unset | JSON lines per denoising step. |
 | `MAGI2_PROFILE`, `MAGI2_MOE_PROFILE` | 0 | Per-module and per-MoE-phase profiling (slower). |
+
+## 11. Sampling shortcuts (they change the algorithm; all off by default)
+
+Sections 1–10 keep the sampler as upstream: 100 UniPC steps (`solver_order` 2, flow shift 5),
+two forwards per step. This section is about doing fewer block evaluations. Everything here
+changes what is computed, is behind a flag, and is off unless the flag is set.
+
+**How it is judged.** Each variant is one 640×384 / 10 s clip with the launcher defaults
+(SageAttention FP8), same prompt and seed, compared with the 100-step clip of section 8:
+PSNR / SSIM of the frames, relative L2 of the final video latent, and for the audio its
+level, the SNR of the waveform and the correlation of its 50 ms loudness envelope. The
+floor is what a second run of the *same* settings gives, because runs do not reproduce
+(section 5): **31.6 dB / 0.954, latent 0.116, audio SNR 14.3 dB, envelope 0.988.**
+`tools/compare_sweep_4090.py`.
+
+All variants of a table ran in one process (`entry.py --sweep variants.json`), so the
+expert stack was read from disk once.
+
+### Step cache (`MAGI2_STEP_CACHE=<threshold>`, `inference/model/step_cache.py`)
+
+First-Block Cache / TeaCache on the transformer block. Layer 0 always runs. The change of
+its residual from the previous step (relative L1, on every 8th token, video and audio
+separately, the larger of the two) is accumulated; while the sum is under the threshold
+the other 39 layers are skipped and the block output is `x_1` plus the residual
+`x_out − x_1` of the last evaluated step. The two CFG branches keep separate residuals and
+share one decision. The first 5 and last 3 steps are always evaluated, at most 3 steps in
+a row are cached.
+
+A cached step takes 0.30 s instead of 8.7 s. The distance is large in the first 8 steps
+(0.11 → 0.02), flat at 0.012–0.017 in the middle and rises to 0.09 at the end; audio moves
+faster than video from step 12 on, so audio usually decides.
+
+| Variant | Cached steps | Block evaluations | Denoising | PSNR / SSIM | Latent | Audio: level, SNR, envelope |
+|---|---|---|---|---|---|---|
+| none (second run of the reference settings) | 0 | 200 | 869–904 s | 31.6 dB / 0.954 | 0.116 | −35.7 dB, 14.3 dB, 0.988 |
+| `MAGI2_STEP_CACHE=0.02` | 31 | 138 | 622 s | 29.7 dB / 0.940 | 0.150 | −35.8 dB, 9.6 dB, 0.980 |
+| **`MAGI2_STEP_CACHE=0.03`** | 44 | 112 | **511 s** | 29.1 dB / 0.931 | 0.162 | −35.9 dB, 12.0 dB, 0.991 |
+| `MAGI2_STEP_CACHE=0.03`, earlier run | 43 | 114 | 516 s | 28.2 dB / 0.913 | 0.188 | −35.8 dB, 12.4 dB, 0.987 |
+| `MAGI2_STEP_CACHE=0.03`, single run from the launcher | 43 | 114 | 524 s | 28.6 dB / 0.919 | 0.178 | −35.9 dB, 9.3 dB, 0.978 |
+| `MAGI2_STEP_CACHE=0.045` | 59 | 82 | 380 s | 24.4 dB / 0.846 | 0.263 | −35.9 dB, 10.0 dB, 0.980 |
+| `MAGI2_STEP_CACHE=0.045`, last 2 layers live (`MAGI2_STEP_CACHE_LIVE_TAIL=2`) | 59 | 82 | 411 s | 26.5 dB / 0.892 | 0.216 | −36.0 dB, 9.4 dB, 0.979 |
+| `MAGI2_STEP_CACHE=0.03`, last 2 layers live | 45 | 110 | 524 s | 28.5 dB / 0.919 | 0.173 | −35.9 dB, 10.2 dB, 0.983 |
+
+At 0.03 the clip is 2.5–3.4 dB further from the reference than a rerun is, with the audio
+envelope unchanged; at 0.045 the picture has visibly moved away (same scene and motion,
+different detail). Frames of all of them were looked at and none shows artifacts.
+
+*Live tail*: with `MAGI2_STEP_CACHE_LIVE_TAIL=2` the residual covers layers 1–37 and the
+two dense layers after them run on cached steps too (0.64 s per cached step instead of
+0.30 s, peak VRAM 20.8–21.1 GiB). At 0.045 that recovers 2 dB (one run each, and two runs
+of one setting differ by about 1 dB); at 0.03 it changes nothing measurable.
+
+Things that did not help:
+
+- *Extrapolating the residual* linearly in the timestep from the last two evaluated steps:
+  26.1 dB / 0.886 against 29.1 dB / 0.931 at the same 44 cached steps. Removed.
+- *Keeping the residuals on the GPU*: two residuals and `x_1` are 2.3 GiB at the peak of
+  the step; the card filled up (allocator mapping failures, 22.6 GiB allocated). They now
+  live in pinned host memory (three 0.77 GB copies per evaluated forward, 0.2 s per step);
+  peak VRAM 20.4–20.5 GiB.
+
+### CFG interval (`MAGI2_CFG_INTERVAL=lo,hi`)
+
+The unconditional forward runs only on steps with `lo ≤ step / steps < hi`; elsewhere the
+conditional velocity is used alone. An unguided step takes 4.3 s instead of 8.7 s.
+
+| Variant | Block evaluations | Denoising | PSNR / SSIM | Audio: level, SNR, envelope |
+|---|---|---|---|---|
+| `0,0.7` | 170 | 738 s | 30.0 dB / 0.942 | −36.9 dB, 1.6 dB, 0.949 |
+| `0,0.5` | 150 | 652 s | 29.9 dB / 0.937 | −38.9 dB, 0.3 dB, 0.848 |
+| `0,0.5`, guidance term of the last guided step carried over (`MAGI2_CFG_INTERVAL_MODE=reuse`) | 150 | 652 s | 25.7 dB / 0.868 | −32.2 dB (peak −3.3 dB), −3.8 dB, 0.864 |
+
+The picture tolerates it; **the audio does not**. Without guidance in the last half the
+track is 3 dB quieter and its envelope no longer follows the reference; carrying the
+guidance term over instead overshoots (3.5 dB louder, peaks near clipping). The two
+modalities share one forward, so the unconditional pass cannot be dropped for video only.
+Not recommended; the flag stays for experiments.
+
+### Fewer steps
+
+The solver is already second order (UniPC with corrector), so there is no solver to
+upgrade; what can change is the step count.
+
+| Variant | Block evaluations | Denoising | PSNR / SSIM vs the 100-step clip | Audio: level, envelope |
+|---|---|---|---|---|
+| 60 steps | 120 | 522 s | 19.3 dB / 0.674 | −35.4 dB, 0.896 |
+| 40 steps | 80 | 347 s | 19.2 dB / 0.656 | −36.2 dB, 0.918 |
+| 50 steps + `MAGI2_STEP_CACHE=0.06` | 52 | 238 s | 19.4 dB / 0.690 | −37.4 dB, 0.958 |
+
+A different step count gives a different clip: same scene, composition and motion, other
+details, 19 dB from the 100-step one whatever the count (60 and 40 steps are 18.8 dB from
+each other). PSNR against the 100-step clip therefore cannot rank these; by eye all three
+are clean and sharp. They are a different trade from the step cache, which stays close to
+the 100-step clip.
+
+### Hot experts resident on the GPU: no
+
+The idea was to spend the 3–4 GiB of free VRAM on the most used experts. It cannot make a
+step faster, for two measured reasons. The copy of the next layer is already hidden
+(section 6: the compute stream waits about 0 ms for weights), and it does not slow the MoE
+kernel down either: layer 19 takes 32.3–32.9 ms with zero, one or two whole-layer copies
+(1.58 GiB, 63.6 ms each) running on the copy stream at the same time. There is no
+contention to remove. With the step cache the free VRAM is in any case smaller
+(20.5 GiB peak).
+
+### What it adds up to
+
+| | Denoising | End to end, cold start | In a process that already holds the experts |
+|---|---|---|---|
+| default | 869 s | 20.3 min | about 15 min |
+| `MAGI2_STEP_CACHE=0.03` | 511 s | **15.5 min** (15 min 31 s; 524 s of denoising, 28.6 dB / 0.919) | about 9 min |
+| 50 steps + `MAGI2_STEP_CACHE=0.06` | 238 s | not run | about 4.5 min |
+
+The cold start is 5.3 min of reading 57 GiB from a SATA disk at 0.19 GB/s, which nothing
+here touches. The stated goal of 5–8 minutes in total is met only by the last row, in a
+process that stays alive between generations (`--sweep` / `--samples`), and that row is a
+different clip from the 100-step one.
+
+### A second prompt
+
+`prompts/eval/01_talking_head.json` (a woman speaking two sentences to the camera), same
+settings, against its own 100-step clip:
+
+| Variant | Cached steps | Denoising | PSNR / SSIM | Latent | Audio: level, SNR, envelope |
+|---|---|---|---|---|---|
+| none | 0 | 887 s | reference | | −29.5 dB |
+| `MAGI2_STEP_CACHE=0.03` | 45 | 502 s | 29.3 dB / 0.927 | 0.258 | −29.5 dB, 4.3 dB, 0.996 |
+
+Same face, expressions and framing in the frames compared; the speech has the same level
+and loudness envelope. There is no rerun of this prompt to give its floor, and the speech
+was not listened to.
+
+### A bug found on the way: generations after the 6th in one process
+
+With `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (the launcher's setting) the
+**7th generation of one process is not finite**: the hidden state after layer 2, the
+first MoE layer, in the first forward of the run; the MoE kernel's own output is finite.
+Three processes out of three failed at exactly that generation. Single-generation runs,
+which is everything in sections 1–10, never did.
+
+- `expandable_segments:False`: nine generations fine, but the allocator then fragments;
+  a later run died with out-of-memory on a 982 MiB request at 20.3 GiB allocated.
+- Checking every tensor of a layer for NaN (`MAGI2_NAN_CHECK=2`), which waits for the GPU
+  after every part of a layer: nine generations fine. The failure needs the queue.
+- So the launcher keeps `expandable_segments:True` and sets `MAGI2_SYNC_FIRST_STEP=1`: the
+  first step of every run waits for the GPU after each part of a layer (12.2 s instead of
+  8.7 s, once per run). Ten generations in one process were fine with it.
+
+**This is a workaround; which kernel reads memory the allocator has remapped was not
+established.** The sampler now raises on a non-finite velocity instead of writing a clip
+from it, and `MAGI2_NAN_CHECK=1|2` names the layer or tensor.
+

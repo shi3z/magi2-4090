@@ -3105,6 +3105,26 @@ class PostAdapter(nn.Module):
         return x_out
 
 
+def _nan_probe(name: str, value: torch.Tensor) -> None:
+    """MAGI2_NAN_CHECK=1: name the first tensor of a layer that is not finite."""
+    if not bool(torch.isfinite(value).all()):
+        bad = ~torch.isfinite(value)
+        rows = bad.reshape(bad.shape[0], -1).any(dim=1).nonzero().flatten()
+        raise FloatingPointError(
+            f"non-finite {name}: {int(bad.sum())} of {bad.numel()} values, {rows.numel()} of {bad.shape[0]} rows, "
+            f"first rows {rows[:8].tolist()}, last row {int(rows[-1])}, shape {tuple(value.shape)}"
+        )
+
+
+# Set by the sampler for the first step of a run (MAGI2_SYNC_FIRST_STEP=1): wait for the GPU
+# after every part of a layer.  See docs/RTX4090_PORT.md section 11, "expandable_segments".
+SYNC_EVERY_OP = False
+
+
+def _sync_probe(name: str, value: torch.Tensor) -> None:
+    torch.cuda.synchronize(value.device)
+
+
 class TransformerLayer(nn.Module):
     def __init__(self, model_config: ModelConfig, layer_idx: int) -> None:
         super().__init__()
@@ -3222,14 +3242,26 @@ class TransformerLayer(nn.Module):
         h_post_attn_, h_res_attn_, attn_in = self._forward_mhc_pre_attn(
             s, modality_dispatcher
         )
+        probe = _nan_probe if os.environ.get("MAGI2_NAN_CHECK", "0") == "2" else None  # 2: every tensor
+        if probe is None and SYNC_EVERY_OP:
+            probe = _sync_probe
+        if probe:
+            probe("h_post_attn_", h_post_attn_), probe("h_res_attn_", h_res_attn_), probe("attn_in", attn_in)
         attn_out = self.attention(
             attn_in, rope, varlen_handler, modality_dispatcher, cp_split_sizes
         )
+        if probe:
+            probe("attn_out", attn_out)
 
         s_, h_post_mlp_, h_res_mlp_, mlp_in = self._forward_mhc_attn_to_mlp(
             s, attn_out, h_post_attn_, h_res_attn_, modality_dispatcher
         )
+        if probe:
+            probe("s_after_attn", s_), probe("h_post_mlp_", h_post_mlp_), probe("h_res_mlp_", h_res_mlp_)
+            probe("mlp_in", mlp_in)
         mlp_out = self.mlp(mlp_in, modality_dispatcher)
+        if probe:
+            probe("mlp_out", mlp_out)
 
         s = self._forward_mhc_post_mlp(s_, mlp_out, h_post_mlp_, h_res_mlp_)
         return s.reshape(s.shape[0], -1)
@@ -3342,8 +3374,30 @@ class TransformerBlock(nn.Module):
     ) -> torch.Tensor:
         x = x.to(torch.bfloat16)
         x = modality_dispatcher._permute(x)
-        for layer in self.layers:
+        from inference.model import step_cache as _step_cache
+
+        cache = _step_cache.active()
+        if cache is not None:
+            # MAGI2_STEP_CACHE: changes the sampling algorithm; see inference/model/step_cache.py.
+            x1 = self.layers[0](x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+            last = len(self.layers) - cache.live_tail_layers  # layers [last:] always run
+            if cache.decide(x, x1, modality_dispatcher.group_size):
+                x = cache.apply(x1)
+            else:
+                cache.begin_compute(x1)
+                x = x1
+                del x1
+                for layer in self.layers[1:last]:
+                    x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+                cache.store(x)
+            for layer in self.layers[last:]:
+                x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+            return modality_dispatcher._inv_permute(x)
+        nan_check = os.environ.get("MAGI2_NAN_CHECK", "0") in ("1", "2")
+        for index, layer in enumerate(self.layers):
             x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+            if nan_check and not bool(torch.isfinite(x).all()):
+                raise FloatingPointError(f"non-finite hidden state after transformer layer {index}")
         x = modality_dispatcher._inv_permute(x)
         return x
 

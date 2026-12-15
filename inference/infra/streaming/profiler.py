@@ -176,7 +176,7 @@ class StepLogger:
             torch.cuda.reset_peak_memory_stats(self.device)
         self.t0 = time.perf_counter()
 
-    def end(self) -> dict:
+    def end(self, extra: dict | None = None) -> dict:
         from inference.infra.streaming.runtime import get_runtime
 
         torch.cuda.synchronize(self.device)
@@ -199,6 +199,8 @@ class StepLogger:
             runtime.streamer.reset_stats()
             if runtime.profile is not None:
                 rec["moe_profile"] = runtime.profile.summary()
+        if extra:
+            rec.update(extra)
         self.records.append(rec)
         if self.path:
             with open(self.path, "a") as fh:

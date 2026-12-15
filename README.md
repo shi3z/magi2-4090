@@ -185,6 +185,60 @@ other by 0.104.
 
 ---
 
+## Going faster by sampling differently (optional)
+
+Off by default, because these change what is computed. Enable them with environment variables:
+
+```bash
+# recommended: 20.3 -> 15.5 min end to end, 869 -> 511-524 s of denoising
+MAGI2_STEP_CACHE=0.03 scripts/run_local_4090.sh --output out --seconds 10 --num-inference-steps 100
+```
+
+| Variable | Meaning |
+|---|---|
+| `MAGI2_STEP_CACHE=<threshold>` | Step cache (First-Block-Cache style). Layer 0 always runs; when its output has changed little since the last full step (accumulated relative L1, video and audio tokens judged separately), the residual of layers 1–39 is reused. `0.03` is the recommended value. |
+| `MAGI2_STEP_CACHE_WARMUP` / `_TAIL` / `_MAX_SKIP` | Steps always computed at the start (5) and end (3); longest run of reused steps (3). |
+| `MAGI2_STEP_CACHE_LIVE_TAIL=<n>` | Also compute the last *n* layers on reused steps (0). |
+| `MAGI2_CFG_INTERVAL=<lo>,<hi>` | Run the unconditional pass only in this fraction of the steps. Not recommended: it damages the audio. |
+
+Measured at 640×384 / 10 s / seed and prompt of the sample clip, against the default
+(SageAttention FP8, 100 steps) clip. A second run of the *same* settings is already
+31.6 dB / SSIM 0.954 away from it; that is the floor to read the numbers against.
+Audio: mean level, and correlation of the loudness envelope with the reference.
+
+| Setting | Steps reused | Denoising | PSNR / SSIM | Audio level, envelope |
+|---|---|---|---|---|
+| default (rerun) | 0 | 869 s | 31.6 dB / 0.954 | −35.7 dB, 0.988 |
+| `MAGI2_STEP_CACHE=0.02` | 31 | 622 s | 29.7 dB / 0.940 | −35.8 dB, 0.980 |
+| **`MAGI2_STEP_CACHE=0.03`** (three runs) | 43–44 | **511–524 s** | 28.2–29.1 dB / 0.913–0.931 | −35.8 dB, 0.978–0.991 |
+| `MAGI2_STEP_CACHE=0.045` | 59 | 380 s | 24.4 dB / 0.846 | −35.9 dB, 0.980 |
+| `MAGI2_STEP_CACHE=0.045` + `_LIVE_TAIL=2` | 59 | 411 s | 26.5 dB / 0.892 | −36.0 dB, 0.979 |
+| `MAGI2_CFG_INTERVAL=0,0.7` | 0 | 738 s | 30.0 dB / 0.942 | −36.9 dB, 0.949 |
+| `MAGI2_CFG_INTERVAL=0,0.5` | 0 | 652 s | 29.9 dB / 0.937 | **−38.9 dB, 0.848** |
+| `--num-inference-steps 60` | 0 | 522 s | 19.3 dB / 0.674 | level unchanged |
+| `--num-inference-steps 40` | 0 | 347 s | 19.2 dB / 0.656 | level unchanged |
+| `--num-inference-steps 50` + `MAGI2_STEP_CACHE=0.06` | 24 | 238 s | 19.4 dB / 0.690 | −37.4 dB, 0.958 |
+
+- **`MAGI2_STEP_CACHE=0.03` is the setting to use**: 1.7× faster denoising, 2.5–3.4 dB below
+  the rerun floor, audio level unchanged, peak VRAM 20.1–20.5 GiB. A single run from the
+  launcher took 15 min 31 s in total (20 min 19 s without). It also held on a second prompt
+  (a talking head: 887 → 502 s, 29.3 dB / 0.927, same speech level).
+- **Fewer steps give a different clip** of the same scene (about 19 dB whatever the count), so
+  PSNR cannot rank them; the frames inspected were clean. The sampler is already second-order
+  UniPC, so there was no solver to upgrade.
+- **Skipping the unconditional pass** keeps the picture but not the sound.
+- **Keeping hot experts resident on the GPU** gains nothing: the MoE kernel takes 32.3–32.9 ms
+  with zero, one or two layer copies running beside it.
+- The audio was compared by level, waveform SNR and envelope, not by listening.
+
+The cold start (5.3 min reading 57 GiB from a SATA disk) is untouched by all of this. To
+generate several clips without paying it each time, run them in one process: `--samples`, or
+`--sweep variants.json` for variants of one prompt (each variant: `name`, optional `env`,
+`steps`, `seed`, `prompt_file`). Denoising plus decode is then about 9 min with
+`MAGI2_STEP_CACHE=0.03` (estimated from the denoising times). `tools/compare_sweep_4090.py
+<dir> --ref <reference dir>` prints the table above. Details in section 11 of the
+[technical notes](docs/RTX4090_PORT.md).
+
 ## Known limitations
 
 - **Slow start.** The 57 GiB expert stack is read from disk on every run: 6 minutes on a SATA HDD.
@@ -201,6 +255,9 @@ other by 0.104.
 - **Sequential CFG is required at 640×384.** It moves the expert stack over PCIe twice per step.
 - 896×512 and the 1080p refiner have not been tried. The reported runs are eager (no `magi_compile`).
 - One host, one GPU model. Nothing here was tested on other 24 GB cards.
+- **Many generations in one process** need `MAGI2_SYNC_FIRST_STEP=1` (set by the launcher): without
+  it the 7th generation came out non-finite. This is a workaround for a problem whose root cause
+  was not found; the sampler stops with an error on a non-finite result rather than writing it.
 - Building flash-attn needs care with RAM; see the note in the quick start.
 
 ---

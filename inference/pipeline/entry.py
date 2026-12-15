@@ -59,6 +59,10 @@ def parse_args():
     p.add_argument("--seconds", type=float, default=10.0,
                    help="Clip duration. 10s is the only duration the model supports.")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--sweep", type=str, default=None,
+                   help="JSON list of variants [{name, env: {VAR: value}, steps}] run one after "
+                        "the other in this process with the same seed (the model is loaded once). "
+                        "Each variant writes to <output>/<name>/.")
     # Advanced overrides
     p.add_argument("--config", type=str, default=None)
     p.add_argument("--preview-width", type=int, default=None)
@@ -172,6 +176,77 @@ def _enable_deterministic(seed: int):
     print_rank_0(f"[magi2] deterministic mode enabled, seed={seed}")
 
 
+def _run_sweep(args, pipeline, sample, pw, ph, rw, rh) -> None:
+    """Variants of one generation in one process: same prompt and seed, different environment
+    flags (only flags read at run time take effect) and step counts."""
+    import json
+    import time
+
+    summary_path = os.path.join(args.output, "sweep.jsonl")
+    os.makedirs(args.output, exist_ok=True)
+    done: set[str] = set()
+    while True:
+        # The file is read again after every variant, so variants can be appended to a
+        # running sweep (the expert stack takes minutes to load).  A variant named "stop"
+        # ends it; with nothing left to do the sweep waits for the file to change.
+        with open(args.sweep) as fh:
+            variants = json.load(fh)
+        todo = [v for v in variants if v["name"] not in done
+                and not os.path.exists(os.path.join(args.output, v["name"], "sample_000.mp4"))]
+        if not todo:
+            if any(v["name"] == "stop" for v in variants) or os.environ.get("MAGI2_SWEEP_WAIT", "0") != "1":
+                return
+            time.sleep(5)
+            continue
+        variant = todo[0]
+        name = variant["name"]
+        if name == "stop":
+            return
+        done.add(name)
+        out_dir = os.path.join(args.output, name)
+        os.makedirs(out_dir, exist_ok=True)
+        overrides = {k: str(v) for k, v in variant.get("env", {}).items()}
+        overrides["MAGI2_STEP_LOG"] = os.path.join(out_dir, "steps.jsonl")
+        overrides["MAGI2_SAVE_LATENT_PATH"] = os.path.join(out_dir, "latent")
+        saved = {k: os.environ.get(k) for k in overrides}
+        os.environ.update(overrides)
+        if hasattr(pipeline.evaluator.inference_engine, "_latent_save_counter"):
+            pipeline.evaluator.inference_engine._latent_save_counter = 0
+        print_rank_0(f"[magi2 sweep] {name}: {variant}")
+        seed = int(variant.get("seed", args.seed))
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        prompt = sample["prompt"]
+        if variant.get("prompt_file"):  # another prompt for this variant (text embeddings must be cached)
+            with open(variant["prompt_file"]) as fh:
+                prompt = fh.read().strip()
+        t0 = time.time()
+        try:
+            pipeline.run_offline(
+                prompt=prompt, image_path=sample["image_path"],
+                save_path_prefix=f"{out_dir}/sample_000", seconds=args.seconds,
+                preview_width=pw, preview_height=ph, refiner_width=rw, refiner_height=rh,
+                output_width=args.output_width, output_height=args.output_height,
+                num_inference_steps=int(variant.get("steps", args.num_inference_steps or 100)),
+                magi2_refiner_num_inference_steps=args.refiner_num_inference_steps,
+            )
+        except FloatingPointError as exc:
+            # A variant that went non-finite is recorded and the sweep goes on.
+            print_rank_0(f"[magi2 sweep] {name}: FAILED: {exc}")
+            with open(summary_path, "a") as fh:
+                fh.write(json.dumps({"name": name, "variant": variant, "error": str(exc)}) + "\n")
+            torch.cuda.empty_cache()
+            continue
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        with open(summary_path, "a") as fh:
+            fh.write(json.dumps({"name": name, "variant": variant, "run_s": round(time.time() - t0, 1)}) + "\n")
+
+
 def main():
     args = parse_args()
     preset = RESOLUTION_PRESETS[args.resolution]
@@ -206,6 +281,10 @@ def main():
 
     samples = _load_samples(args.samples) if args.samples else _resolve_prompts(args)
     os.makedirs(args.output, exist_ok=True)
+
+    if args.sweep:
+        _run_sweep(args, pipeline, samples[0], pw, ph, rw, rh)
+        samples = []
 
     for idx, sample in enumerate(samples):
         print_rank_0(f"[magi2] sample {idx+1}/{len(samples)}")

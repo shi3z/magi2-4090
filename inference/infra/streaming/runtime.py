@@ -149,6 +149,7 @@ class MoEStreamRuntime:
             torch.cuda.synchronize(self.device)
             prof.add_phase("wait_weights", (time.perf_counter() - t0) * 1e3)
             t0 = time.perf_counter()
+        nan_check = os.environ.get("MAGI2_NAN_CHECK", "0") in ("1", "2")
         y = mh_moe_stream_fwd(
             x_heads,
             gather_ids,
@@ -159,8 +160,13 @@ class MoEStreamRuntime:
             backend=self.backend,
             chunk_heads=self.chunk_heads,
             deterministic=self.deterministic,
-            on_last_launch=lambda: self.streamer.release(layer),
+            # MAGI2_NAN_CHECK holds the slot until the output has been checked.
+            on_last_launch=None if nan_check else (lambda: self.streamer.release(layer)),
         )
+        if nan_check:
+            if not bool(torch.isfinite(y).all()):
+                self._diagnose_non_finite(layer, x_heads, gather_ids, probs, expert_offsets, views, y)
+            self.streamer.release(layer)
         if prof is not None:
             torch.cuda.synchronize(self.device)
             prof.add_phase("decode_gemm_scatter", (time.perf_counter() - t0) * 1e3)
@@ -169,6 +175,36 @@ class MoEStreamRuntime:
             per_expert = 3 * (out_dim * in_dim // 2 + out_dim * in_dim // 16) + 12
             prof.add_usage(layer, expert_offsets, x_heads.size(1), per_expert)
         return y
+
+    def _diagnose_non_finite(self, layer, x_heads, gather_ids, probs, expert_offsets, views, y) -> None:
+        """MAGI2_NAN_CHECK=1: the MoE output of ``layer`` is not finite.  Say which input is at
+        fault, and whether the same call gives a finite result when repeated."""
+        torch.cuda.synchronize(self.device)
+        blob = self.store.blobs[layer]
+        slot_of = self.streamer._slot_of
+        report = {
+            "layer": layer,
+            "y_nonfinite": int((~torch.isfinite(y)).sum()),
+            "x_finite": bool(torch.isfinite(x_heads).all()),
+            "probs_finite": bool(torch.isfinite(probs).all()),
+            "gather_ids_range": [int(gather_ids.min()), int(gather_ids.max()), x_heads.size(0)],
+            "offsets_monotonic": bool((expert_offsets.diff() >= 0).all()),
+            "offsets_last": [int(expert_offsets[-1]), gather_ids.numel()],
+            "slot_of": dict(slot_of),
+        }
+        for attr in ("W_gate", "W_up", "W_down"):
+            w, sc = blob.spans[attr]["weight"], blob.spans[attr]["weight_scale"]
+            for name, view, span in (("packed", views.packed[attr], w), ("scales", views.scales[attr], sc)):
+                host = blob.host[span.offset : span.offset + span.nbytes]
+                diff = int((view.cpu() != host).sum())
+                report[f"{attr}.{name}_bytes_differing_from_host"] = diff
+        # The same call again, into a fresh output (the slot is still held).
+        y2 = mh_moe_stream_fwd(x_heads, gather_ids, probs, expert_offsets, views, self.scratch,
+                               backend=self.backend, chunk_heads=self.chunk_heads,
+                               deterministic=self.deterministic, on_last_launch=None)
+        torch.cuda.synchronize(self.device)
+        report["repeat_finite"] = bool(torch.isfinite(y2).all())
+        print(f"[magi2 stream] NON-FINITE MoE output: {report}", flush=True)
 
     def describe(self) -> dict:
         return {
