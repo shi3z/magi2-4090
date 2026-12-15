@@ -9,16 +9,35 @@ approximation is on by default in the launcher: attention runs through SageAtten
 FP8 P·V), which is 1.4 s per step faster and 4.5e-3 off on a dense layer. `MAGI2_ATTN_SAGE=0` gives
 exact FlashAttention-2 at 10.0 s per step.
 
-**Sample (generated on one RTX 4090):**
-[samples/rtx4090_fox_640x384_100steps.mp4](samples/rtx4090_fox_640x384_100steps.mp4) — 10 s, 640×384,
-125 frames, 100 denoising steps, with audio. Prompt: `prompts/fox_structured.json` (a red fox in a
-snowy pine forest at dawn). 20.3 minutes end to end, launcher defaults.
+## Latest result
 
-<video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_640x384_100steps.mp4" controls width="640">
-  Your browser does not support embedded video. <a href="samples/rtx4090_fox_640x384_100steps.mp4">Download the sample.</a>
+**10 s of 640×384 video with audio, 100 steps, in 15.5 minutes on one RTX 4090** (8.7 min of
+denoising, 5.3 min loading experts from a SATA disk, 20.1 GiB peak VRAM):
+
+```bash
+MAGI2_STEP_CACHE=0.03 scripts/run_local_4090.sh --output out --seconds 10 --num-inference-steps 100
+```
+
+<video src="https://github.com/shi3z/magi2-4090/raw/main/samples/rtx4090_fox_640x384_100steps_stepcache.mp4" controls width="640">
+  Your browser does not support embedded video. <a href="samples/rtx4090_fox_640x384_100steps_stepcache.mp4">Download the sample.</a>
 </video>
 
-![Frame at 5 s of the RTX 4090 sample](docs/figures/rtx4090_fox_640x384_frame5s.png)
+![Frame at 5 s of the step-cache sample](docs/figures/rtx4090_fox_640x384_stepcache_frame5s.png)
+
+[samples/rtx4090_fox_640x384_100steps_stepcache.mp4](samples/rtx4090_fox_640x384_100steps_stepcache.mp4)
+— 125 frames, prompt `prompts/fox_structured.json` (a red fox in a snowy pine forest at dawn).
+
+| Configuration (640×384, 10 s, 100 steps) | Denoising | End to end | Sample |
+|---|---|---|---|
+| **`MAGI2_STEP_CACHE=0.03`** (opt-in: 43 of 100 steps reuse the block's residual) | **524 s** | **15.5 min** | [clip](samples/rtx4090_fox_640x384_100steps_stepcache.mp4) |
+| Launcher defaults (SageAttention FP8), 8.7 s per step | 869 s | 20.3 min | [clip](samples/rtx4090_fox_640x384_100steps.mp4) |
+| Exact attention (`MAGI2_ATTN_SAGE=0`), 10.0 s per step | 1005 s | 22.6 min | |
+| First version of this port, 18.4 s per step | about 1840 s | | |
+
+The step cache is off by default because it changes what is computed: its clip is
+28.6 dB / SSIM 0.919 from the default one, where a plain rerun of the default is 31.6 dB / 0.954;
+audio level is unchanged. All settings and measurements:
+[Going faster by sampling differently](#going-faster-by-sampling-differently-optional).
 
 ---
 
